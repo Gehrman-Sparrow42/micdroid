@@ -1,102 +1,237 @@
 # USB Mic
 
-Use an Android phone as a low-latency, ad-free microphone on Windows over a
-USB cable.
+Use your Android phone as a low-latency microphone for Windows over a USB cable.
+
+USB Mic streams uncompressed audio from the phone to a small tray app on the PC,
+which plays it into a virtual audio device. Any program that accepts a microphone
+(Discord, OBS, Zoom, Teams, games) can then use the phone as its input. There are
+no ads, no time limits, no account, and no network connection involved.
 
 ```
-Phone mic --AudioRecord--> TCP 127.0.0.1:5000 --adb reverse (USB)--> PC app --cpal/WASAPI--> VB-Cable "CABLE Input"
-                                                                                                   |
-                                         Discord / OBS / Zoom use "CABLE Output" as microphone <---+
+ Android phone                           Windows PC
+┌──────────────────────┐   USB cable   ┌──────────────────────────────┐
+│ Microphone           │  adb reverse  │ usbmic.exe (tray)            │
+│   AAudio/AudioRecord ├──────────────►│   jitter buffer              │
+│   48 kHz mono PCM    │  TCP :5000    │   drift correction           │
+│   foreground service │               │   gate / limiter (optional)  │
+└──────────────────────┘               │   WASAPI ──► CABLE Input     │
+                                       └──────────────┬───────────────┘
+                                                      │ VB-Cable
+                                  Discord, OBS, ... ◄─┘ "CABLE Output"
 ```
 
-* Raw 48 kHz mono 16-bit PCM, no compression (about 94 KB/s, trivial over USB).
-* About 30 ms jitter buffer (adjustable), with adaptive drift correction instead of
-  dropping samples, so there are no periodic clicks.
-* The phone keeps streaming with the screen off (microphone foreground service and wake lock).
-  On MediaTek/HyperOS phones, the normal capture path delivers audio in ~200 ms
-  batches while the screen is off, which sounds choppy. **Mic** and **Raw**
-  therefore capture through AAudio low-latency (fast/MMAP path), and **Voice**
-  uses the VoIP path. Both stay smooth with the screen off. The PC also raises
-  its jitter buffer automatically if audio ever arrives in bursts.
-* Unplugging or replugging the cable and restarting either app reconnects
-  automatically. The PC app re-creates the `adb reverse` tunnel by itself.
-* The PC app lives in the notification area (tray) and starts with Windows. The
-  icon colour shows the state: grey = no phone, amber = waiting, green = streaming,
-  red = muted or error. Left click opens the window; right click opens a menu with
-  Mute, Start with Windows, and Quit.
-* The window has an FPS limit (10, 15, 30, or 60; default 30). A minimized or closed window is not
-  rendered at all.
-* Optional processing, off by default and free when off:
-  * **Noise gate**: silences the mic below a threshold.
-  * **Hard limiter**: Premiere-style input boost, maximum amplitude, and release,
-    with 5 ms look-ahead. The output never exceeds the ceiling.
+## Features
 
-## Components
+- **Low latency, lossless audio.** 48 kHz, 16-bit mono PCM with no compression,
+  sent in 10 ms packets. The default jitter buffer is 30 ms and is adjustable.
+- **No clicks from clock drift.** The phone's and the PC's audio clocks never run
+  at exactly the same speed. Instead of dropping or repeating samples, the
+  receiver resamples by up to ±0.5 % to keep the buffer at its target.
+- **Works with the screen off.** Streaming runs in a microphone foreground
+  service with a wake lock. Some phones (observed on MediaTek/HyperOS) batch
+  normal microphone capture into ~200 ms chunks while the screen is off. USB Mic
+  avoids this by using AAudio's low-latency path for the Mic and Raw modes and
+  the VoIP path for Voice mode.
+- **Three capture modes on the phone:**
+  - *Voice*: the phone's noise suppression and echo cancellation, best for calls.
+  - *Mic*: standard microphone tuning.
+  - *Raw*: unprocessed audio without automatic gain, for recording and OBS.
+- **Hands-off connection.** The PC app watches for the phone and sets up the
+  `adb reverse` tunnel itself. Unplugging the cable or restarting either app
+  reconnects automatically.
+- **Tray app.** Starts with Windows and stays in the notification area. The icon
+  colour shows the state: grey for no phone, amber for waiting, green for
+  streaming, red for muted or error. Left-click opens the window; right-click
+  offers Mute, Start with Windows, and Quit.
+- **Optional processing**, off by default and costing nothing while off:
+  - *Noise gate* that silences the input below a threshold.
+  - *Hard limiter* with input boost, output ceiling, release time, and 5 ms
+    look-ahead. The output never exceeds the ceiling.
+- **Light on resources.** The window has an FPS cap (10, 15, 30, or 60; default
+  30) and is not rendered at all while minimized or hidden in the tray.
 
-| Folder | What |
+## Requirements
+
+| Component | Requirement |
 |---|---|
-| `desktop-rust/` | Windows receiver: tray icon, egui window, TCP server, ADB watcher, DSP, audio output |
-| `android-kotlin/` | Android app: Compose UI, foreground service, `AudioRecord` streamer |
-| `docs/PROTOCOL.md` | Wire protocol (16-byte hello + `PMOK`/`PMER` reply + raw PCM) |
-| `docs/PLAN.md` | Original design notes (Turkish) |
-| `docs/WIFI_PLAN.md` | Wi-Fi support: design and implementation plan (Turkish, not implemented yet) |
-| `tools/sine_sender.py` | Fake phone for testing the desktop side without a device |
-| `tools/install-desktop.bat` | Build the release exe, install it to `dist\`, and (re)start it |
+| PC | Windows 10 or 11 |
+| Virtual audio device | [VB-Audio Virtual Cable](https://vb-audio.com/Cable/) (free) |
+| ADB | Android platform-tools (`winget install Google.PlatformTools`) |
+| Phone | Android 9 (API 28) or newer, with USB debugging enabled |
+| Cable | Any USB data cable |
 
-## Setup
+There are no prebuilt binaries yet, so both apps are built from source (see
+[Building from source](#building-from-source)).
 
-### PC (Windows)
+## Getting started
 
-1. Install [VB-Cable](https://vb-audio.com/Cable/).
-2. Make sure `adb` is available: on `PATH`, next to `usbmic.exe`, in
-   `%LOCALAPPDATA%\Android\Sdk\platform-tools`, or installed via
-   `winget install Google.PlatformTools`.
-3. Build, install, and start it with `tools\install-desktop.bat`. This copies
-   the exe to `dist\usbmic.exe`, which the "Start with Windows" entry points at,
-   so later rebuilds do not clash with the running copy. Closing the window
-   keeps the app running in the tray; use **Quit** (window or tray menu) to stop it.
-   Settings are stored in `%LOCALAPPDATA%\usbmic\settings.json` and the log in
-   `usbmic.log` in the same folder.
-4. In Discord, OBS, or any other app, choose **CABLE Output (VB-Audio Virtual Cable)** as the
-   microphone.
+### 1. Prepare the PC
 
-### Phone
+1. Install VB-Cable and reboot if the installer asks you to.
+2. Install ADB. The app looks for `adb.exe` on `PATH`, next to `usbmic.exe`, and
+   in `%LOCALAPPDATA%\Android\Sdk\platform-tools`.
+3. Build and install the desktop app:
+   ```bat
+   tools\install-desktop.bat
+   ```
+   This builds a release binary, copies it to `dist\usbmic.exe`, and starts it.
+   The app appears in the notification area.
 
-1. Turn on Developer options, then **USB debugging**. On Xiaomi/HyperOS, also turn on
-   **Install via USB**.
-2. Build and install:
+### 2. Prepare the phone
+
+1. Enable **Developer options**, then turn on **USB debugging**. On Xiaomi,
+   Redmi, and POCO phones, also turn on **Install via USB**.
+2. Connect the phone and accept the "Allow USB debugging" prompt.
+3. Build and install the app:
    ```sh
    cd android-kotlin
    gradlew assembleDebug
    adb install -r app/build/outputs/apk/debug/app-debug.apk
    ```
-3. Open **USB Mic** and press **Start**. On Xiaomi phones, also disable battery
-   optimization for the app (the app shows a button for this).
+4. Open **USB Mic** and grant the microphone and notification permissions.
+5. If the app shows a battery optimization warning, tap **Disable optimization**.
+   On Xiaomi/HyperOS this keeps the system from stopping the stream in the
+   background.
 
-## Development
+### 3. Stream
+
+1. Press **Start** on the phone. The phone shows "Streaming to PC" and the tray
+   icon turns green.
+2. In the program you want to use, select **CABLE Output (VB-Audio Virtual Cable)**
+   as the microphone.
+
+You can lock the phone; streaming continues.
+
+## Configuration
+
+Open the window from the tray icon. Settings are saved automatically.
+
+| Setting | Default | Notes |
+|---|---|---|
+| Output device | Auto | Uses "CABLE Input" if present, otherwise the system default |
+| Gain | 0 dB | Applied before the gate and limiter |
+| Jitter buffer target | 30 ms | Lower means less latency; raise it if you hear dropouts. Raised automatically while packets arrive in bursts |
+| Noise gate | Off | Threshold in dBFS |
+| Hard limiter | Off | Boost, ceiling, and release |
+| FPS limit | 30 | Window redraw cap |
+| Start with Windows | On | Starts hidden in the tray |
+
+Files:
+
+- Settings: `%LOCALAPPDATA%\usbmic\settings.json`
+- Log: `%LOCALAPPDATA%\usbmic\usbmic.log`
+
+Closing the window keeps the app running in the tray. Use **Quit** in the window
+or the tray menu to stop it.
+
+## Troubleshooting
+
+**The phone says "Waiting for PC".**
+Make sure the PC app is running (check the tray) and that `adb devices` lists the
+phone as `device`, not `unauthorized`. If it is unauthorized, unplug the phone,
+plug it back in, and accept the prompt on the phone.
+
+**`adb install` fails with `INSTALL_FAILED_USER_RESTRICTED`.**
+On Xiaomi/HyperOS, enable **Install via USB** in Developer options. If you
+declined the on-screen install prompt once, the system may cancel later
+attempts without asking until you turn the option off and on again.
+
+**Audio crackles or drops out.**
+Raise the jitter buffer target in the PC window. The *Latency & diagnostics*
+section shows the buffer fill, underruns, and the largest gap between packets.
+
+**Audio is choppy only while the phone screen is off.**
+Make sure you are on the latest app build and that battery optimization is
+disabled for USB Mic. Try Voice mode to compare.
+
+**Nothing reaches Discord or OBS.**
+Check that the program uses **CABLE Output** as its microphone, and that both
+CABLE devices are set to 48000 Hz in the Windows sound settings.
+
+## Building from source
+
+### Desktop (Rust)
+
+Requires the stable Rust toolchain (MSVC target) and the Visual Studio C++ build
+tools.
 
 ```sh
-# desktop
-cd desktop-rust && cargo test && cargo clippy --all-targets
-
-# end-to-end without a phone (desktop app running)
-python tools/sine_sender.py --freq 1000 --seconds 10 --drift-ppm 300
-
-# android (JDK 17+, compileSdk 37.1, NDK 28 + CMake 3.22 for the AAudio wrapper)
-cd android-kotlin && gradlew testDebugUnitTest lintDebug assembleDebug
-
-# start streaming from the PC (permission must already be granted)
-adb shell am start -n com.local.usbmic/.MainActivity --es source RAW --ez start true
-
-# screen-off check: per-5 s capture timing from the phone
-adb shell cmd power sleep
-adb logcat -s UsbMic:*        # look for "stats screen=OFF ... maxReadGap"
-python tools/analyze_wav.py recording.wav   # per-second dropout/click report (numpy)
+cd desktop-rust
+cargo build --release
+cargo test
+cargo clippy --all-targets
 ```
 
-Debug builds of the desktop app keep a console window. Set
-`RUST_LOG=usbmic=debug` to log buffer fill and drift statistics every 5 s.
+Debug builds keep a console window. Set `RUST_LOG=usbmic=debug` to log buffer
+fill, drift, and packet timing every 5 seconds.
+
+### Android (Kotlin)
+
+Requires JDK 17 or newer, Android SDK platform 37.1, NDK 28, and CMake 3.22. The
+NDK builds a small C wrapper around AAudio.
+
+```sh
+cd android-kotlin
+gradlew testDebugUnitTest lintDebug assembleDebug
+```
+
+### Testing tools
+
+```sh
+# Fake phone: sends a sine wave to the PC app, with simulated clock drift
+python tools/sine_sender.py --freq 1000 --seconds 10 --drift-ppm 300
+
+# Start streaming from the PC (permissions must already be granted)
+adb shell am start -n com.local.usbmic/.MainActivity --es source RAW --ez start true
+
+# Screen-off check: the phone logs capture timing every 5 seconds
+adb shell cmd power sleep
+adb logcat -s UsbMic:*
+
+# Per-second dropout and click report for a recording of CABLE Output (needs numpy)
+python tools/analyze_wav.py recording.wav
+```
+
+## Project layout
+
+```
+desktop-rust/               Windows receiver
+  src/main.rs               entry point, single-instance guard
+  src/controller.rs         starts and supervises the worker threads
+  src/adb.rs                finds adb, watches for devices, maintains the tunnel
+  src/server.rs             TCP listener, handshake, PCM decoding
+  src/resample.rs           drift-correcting resampler, adaptive buffer target
+  src/audio.rs              output device selection and audio callback (cpal)
+  src/dsp.rs                noise gate and look-ahead limiter
+  src/ui.rs, src/tray.rs    egui window and tray icon
+android-kotlin/             Android app
+  .../AudioStreamer.kt      capture loop, TCP connection, reconnects
+  .../Capture.kt            AAudio and AudioRecord capture back ends
+  .../MicForegroundService.kt
+  .../MainActivity.kt       Compose UI
+  src/main/cpp/             AAudio JNI wrapper
+docs/
+  PROTOCOL.md               wire protocol (v1)
+  WIFI_PLAN.md              Wi-Fi design and implementation plan (Turkish)
+  PLAN.md                   original design notes (Turkish)
+tools/                      install script, fake phone, WAV analyzer
+```
+
+## Protocol
+
+The phone opens a TCP connection to `127.0.0.1:5000`, which `adb reverse`
+forwards to the PC. It sends a 16-byte hello (`PMIC`, version, channels, sample
+rate, bit depth) and waits for `PMOK` before streaming raw little-endian PCM. The
+reply lets the phone tell a running PC app apart from an idle tunnel. See
+[docs/PROTOCOL.md](docs/PROTOCOL.md) for details.
+
+## Roadmap
+
+Wi-Fi support is planned as protocol v2: UDP audio with Opus and packet loss
+concealment, encryption, QR code pairing, automatic discovery, and selectable
+latency presets. Raw PCM stays available as an option. See
+[docs/WIFI_PLAN.md](docs/WIFI_PLAN.md).
 
 ## License
 
-MIT
+[MIT](LICENSE)
