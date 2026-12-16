@@ -111,6 +111,13 @@ impl DriftResampler {
 
         if self.mode == Mode::Buffering {
             if src.len() >= target {
+                // Start (or resume) at exactly the target latency: a burst
+                // that arrived while we were silent would otherwise only drain
+                // slowly through the ±0.5 % drift correction.
+                let excess = src.len() - target;
+                if excess > 0 {
+                    src.skip(excess);
+                }
                 self.mode = Mode::Playing;
                 self.smoothed_fill = src.len() as f64;
                 self.t = 0.0;
@@ -197,6 +204,17 @@ mod tests {
     }
 
     #[test]
+    fn starts_at_target_latency_after_burst() {
+        let mut r = DriftResampler::new(48000, 48000);
+        let mut q = Q(VecDeque::from(vec![0.5; 3000]));
+        let mut out = vec![0.0; 480];
+        r.process(&mut q, &mut out, 1440);
+        // 1440 target - 2 primed samples - ~480 consumed
+        assert!((950..=1000).contains(&q.len()), "fill {}", q.len());
+        assert_eq!(r.overfill_skips, 0);
+    }
+
+    #[test]
     fn underrun_goes_back_to_buffering() {
         let mut r = DriftResampler::new(48000, 48000);
         let mut q = Q(VecDeque::from(vec![0.25; 50]));
@@ -250,9 +268,9 @@ mod tests {
         let mut r = DriftResampler::new(44100, 48000);
         let mut q = Q((0..44100).map(|i| i as f32).collect());
         let mut out = vec![0.0; 4800];
-        r.process(&mut q, &mut out, 20000);
-        // after 4800 output samples ~4410 input samples consumed (fill was
-        // far above target so ratio is +0.5% at most)
+        r.process(&mut q, &mut out, 44100);
+        // after 4800 output samples ~4410 input samples consumed (fill is at
+        // target, so the drift correction is ~0)
         let consumed = 44100 - q.len();
         assert!((4380..4460).contains(&consumed), "consumed {consumed}");
     }
