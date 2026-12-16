@@ -13,7 +13,7 @@ use crate::controller::Controller;
 use crate::dsp::{db_to_lin, LIMITER_LOOKAHEAD_MS};
 use crate::icon_draw::{render_icon, ICON_BLUE};
 use crate::server;
-use crate::settings::Settings;
+use crate::settings::{Settings, FPS_CHOICES};
 use crate::state::{AdbStatus, OutputStatus};
 
 const GREEN: Color32 = Color32::from_rgb(60, 200, 90);
@@ -29,8 +29,9 @@ struct Meter {
 }
 
 impl Meter {
-    fn feed(&mut self, peak: f32) {
-        self.level = if peak > self.level { peak } else { self.level * 0.85 };
+    /// `decay` is the fall factor for this frame (frame-rate independent).
+    fn feed(&mut self, peak: f32, decay: f32) {
+        self.level = if peak > self.level { peak } else { self.level * decay };
         let now = Instant::now();
         if peak >= self.hold || self.hold_until.is_none_or(|t| now > t) {
             self.hold = peak.max(self.level);
@@ -52,6 +53,9 @@ pub struct App {
     /// drag to end).
     dirty: bool,
     autostart_error: Option<String>,
+    /// Start of the previous frame, for the FPS limit and meter decay.
+    last_frame: Instant,
+    frame_dt: f32,
 }
 
 /// Open the window and block until the user closes it.
@@ -94,15 +98,35 @@ impl App {
             kbps: 0.0,
             dirty: false,
             autostart_error: None,
+            last_frame: Instant::now(),
+            frame_dt: 0.0,
         }
+    }
+
+    /// Hard frame cap: sleep away the rest of the frame budget. Input-driven
+    /// redraws (mouse movement) are capped too, not only the timed ones.
+    fn pace(&mut self, fps: u32) -> Duration {
+        let budget = Duration::from_secs_f32(1.0 / fps.clamp(1, 240) as f32);
+        let elapsed = self.last_frame.elapsed();
+        if elapsed < budget {
+            std::thread::sleep(budget - elapsed);
+        }
+        let now = Instant::now();
+        // Cap dt so meters don't jump after a long pause.
+        self.frame_dt = now.duration_since(self.last_frame).as_secs_f32().min(0.5);
+        self.last_frame = now;
+        budget
     }
 
     fn update_telemetry(&mut self) {
         let sh = &self.ctl.shared;
-        self.input.feed(sh.level_peak.swap(0.0));
-        self.output.feed(sh.out_peak.swap(0.0));
+        // Same visual fall speed at any frame rate (tuned at 30 fps).
+        let decay = 0.85f32.powf(self.frame_dt * 30.0);
+        self.input.feed(sh.level_peak.swap(0.0), decay);
+        self.output.feed(sh.out_peak.swap(0.0), decay);
         let gr = sh.limiter_reduction_db.swap(0.0);
-        self.reduction_db = if gr > self.reduction_db { gr } else { self.reduction_db * 0.9 };
+        let gr_decay = 0.9f32.powf(self.frame_dt * 30.0);
+        self.reduction_db = if gr > self.reduction_db { gr } else { self.reduction_db * gr_decay };
         let now = Instant::now();
         if now.duration_since(self.last_rate_check) >= Duration::from_secs(1) {
             let b = sh.bytes_received.load(Ordering::Relaxed);
@@ -173,8 +197,14 @@ fn level_meter(ui: &mut egui::Ui, label: &str, m: &Meter, grey: bool, marker: Op
 
 impl eframe::App for App {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        // Note: eframe does not call ui() at all while the window is
+        // minimized, so a minimized window costs no rendering.
+        let cfg = self.ctl.settings();
+        let budget = self.pace(cfg.fps_limit);
         self.update_telemetry();
-        ui.ctx().request_repaint_after(Duration::from_millis(33));
+
+        // Timed redraw for the live meters, at most `fps_limit` per second.
+        ui.ctx().request_repaint_after(budget);
 
         let sh = self.ctl.shared.clone();
         let adb = sh.adb.lock().unwrap().clone();
@@ -249,6 +279,7 @@ impl eframe::App for App {
                 });
 
                 ui.separator();
+                self.window_section(ui, &mut s);
                 self.app_section(ui, &before);
             });
         });
@@ -286,6 +317,22 @@ impl App {
             if ui.button("Refresh").on_hover_text("Re-scan output devices").clicked() {
                 self.devices = self.ctl.output_devices();
             }
+        });
+    }
+
+    fn window_section(&mut self, ui: &mut egui::Ui, s: &mut Settings) {
+        ui.horizontal(|ui| {
+            ui.label("FPS limit");
+            egui::ComboBox::from_id_salt("fps")
+                .selected_text(format!("{} fps", s.fps_limit))
+                .show_ui(ui, |ui| {
+                    for f in FPS_CHOICES {
+                        ui.selectable_value(&mut s.fps_limit, f, format!("{f} fps"));
+                    }
+                })
+                .response
+                .on_hover_text("Upper bound for window redraws. Audio is not affected.");
+            ui.weak("Minimized: not rendered at all.");
         });
     }
 

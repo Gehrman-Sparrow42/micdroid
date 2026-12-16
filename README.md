@@ -19,6 +19,8 @@ Phone mic --AudioRecord--> TCP 127.0.0.1:5000 --adb reverse (USB)--> PC app --cp
   icon colour shows the state: grey = no phone, amber = waiting, green = streaming,
   red = muted or error. Left click opens the window; right click opens a menu with
   Mute, Start with Windows, and Quit.
+* The window has an FPS limit (10, 15, 30, or 60; default 30). A minimized or closed window is not
+  rendered at all.
 * Optional processing, off by default and free when off:
   * **Noise gate**: silences the mic below a threshold.
   * **Hard limiter**: Premiere-style input boost, maximum amplitude, and release,

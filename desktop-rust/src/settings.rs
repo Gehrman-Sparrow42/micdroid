@@ -8,6 +8,8 @@ use serde::{Deserialize, Serialize};
 use crate::dsp::db_to_lin;
 use crate::state::Shared;
 
+pub const FPS_CHOICES: [u32; 4] = [10, 15, 30, 60];
+
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 #[serde(default)]
 pub struct Settings {
@@ -26,6 +28,9 @@ pub struct Settings {
     pub limiter_boost_db: f32,
     pub limiter_ceiling_db: f32,
     pub limiter_release_ms: f32,
+
+    /// Upper bound for window redraws per second.
+    pub fps_limit: u32,
 }
 
 impl Default for Settings {
@@ -42,6 +47,7 @@ impl Default for Settings {
             limiter_boost_db: 0.0,
             limiter_ceiling_db: -1.0,
             limiter_release_ms: 100.0,
+            fps_limit: 30,
         }
     }
 }
@@ -111,5 +117,6 @@ mod tests {
         assert!(s.muted);
         assert!(!s.limiter_enabled);
         assert_eq!(s.limiter_ceiling_db, -1.0);
+        assert_eq!(s.fps_limit, 30);
     }
 }
