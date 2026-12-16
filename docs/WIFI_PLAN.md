@@ -1,0 +1,390 @@
+# Wi-Fi Desteği: Tasarım ve Uygulama Planı
+
+> Durum: **Plan** (henüz uygulanmadı). Hedef sürüm: protokol v2, masaüstü 0.3, Android 0.3.
+> Bu belge USB sürümünün (protokol v1, `docs/PROTOCOL.md`) üzerine kurulur; mevcut
+> ses zinciri (yakalama → drift düzeltici → limiter/gate → VB-Cable) korunur, yalnızca
+> **taşıma katmanı** genişler.
+
+---
+
+## 1. Hedefler
+
+| # | Hedef | Ölçüt |
+|---|---|---|
+| H1 | Kablosuz, kararlı ses | 5 GHz ağda, ekran kapalı 30 dk: duyulur kesinti 0, PLC olayı < %0.5 |
+| H2 | Düşük gecikme | 5 GHz: uçtan uca medyan ≤ 70 ms, p95 ≤ 100 ms |
+| H3 | Sıfır sürtünme | İlk eşleştirme USB'yle otomatik; sonra telefon "Başlat" → PC'yi kendisi bulur |
+| H4 | Güvenlik | Ağdaki başka cihaz sesi **dinleyemez** ve kanala **ses enjekte edemez** |
+| H5 | USB'den geri adım yok | USB yolu aynı veya daha iyi gecikme/kalite; tek kod yolu |
+| H6 | Kaynak dostu | Telefon ek CPU < %3 (tek çekirdek), PC < %1; Wi-Fi kilidi sadece aktarımda |
+
+Kapsam dışı (şimdilik): internet üzerinden (NAT arkası) bağlantı, birden fazla telefonu
+aynı anda miksleme, PC → telefon ses (kulaklık modu).
+
+---
+
+## 2. Neden bu tasarım? (seçilen / elenen yaklaşımlar)
+
+| Seçenek | Karar | Gerekçe |
+|---|---|---|
+| Kablosuz ADB + mevcut TCP | **Elendi** (sadece ölçüm için) | HyperOS ağ değişince/yeniden başlatınca kapatıyor; TCP kayıpta 100–300 ms takılır |
+| Ses için TCP | **Elendi** | Head-of-line blocking: tek kayıp paketi arkasındaki her şeyi bekletir |
+| WebRTC | **Elendi** | Çok ağır (ICE/DTLS/SRTP/SDP), LAN için gereksiz; Rust+Android entegrasyonu büyük |
+| Standart RTP/SRTP | **Elendi** | SRTP kütüphaneleri ağır; bizim ihtiyacımız 16 baytlık sade başlık |
+| **UDP ses + TCP kontrol, Opus, AES-GCM** | **Seçildi** | Kayıpta beklemez, kodek kayıp telafisi yapar, şifreleme maliyeti ihmal edilebilir |
+| Ham PCM (Wi-Fi'da) | Opsiyon | 768 kbit/s; havada 6× fazla yer kaplar, kayıp telafisi yok → Wi-Fi'da varsayılan değil |
+| Opus | **Varsayılan (Wi-Fi)** | 10 ms çerçeve, 96 kbit/s'te konuşma için şeffaf; yerleşik PLC + FEC |
+| Eşleştirme: QR | Yedek | Kamera izni + CameraX gerekir |
+| **Eşleştirme: USB üzerinden** | **Birincil** | Kullanıcı zaten USB kullanıyor; fiziksel erişim = güven; sıfır arayüz |
+| PIN ile eşleştirme | **Elendi** | Kısa PIN, PAKE olmadan çevrimdışı kaba kuvvete açık |
+
+---
+
+## 3. Mimari
+
+```
+Android                                                 Windows (usbmic.exe)
+┌───────────────────────────────┐                      ┌──────────────────────────────────────┐
+│ Capture (AAudio/AudioRecord)  │                      │ ControlServer (TCP :5000)            │
+│   │ 10 ms, 48 kHz mono i16    │   TCP kontrol (JSON) │   auth, config, raporlar, ping       │
+│   ▼                           │◄────────────────────►│                                      │
+│ Encoder (Opus | PCM)          │                      │ AudioReceiver (UDP :5001)            │
+│   ▼                           │   UDP ses (şifreli)  │   decrypt → replay check → reorder   │
+│ Packetizer + AES-GCM          │─────────────────────►│   ▼                                  │
+│   ▼                           │                      │ PlayoutBuffer (paket tabanlı)        │
+│ Transport                     │                      │   Opus decode / FEC / PLC            │
+│   ├─ UdpTransport (Wi-Fi)     │                      │   ▼                                  │
+│   └─ TcpTransport (USB, adb)  │                      │ (mevcut) ring → DriftResampler       │
+│ ConnectionManager             │                      │   → Gate/Limiter → cpal → VB-Cable   │
+│   USB öncelikli, Wi-Fi yedek  │                      │                                      │
+│ Discovery (NsdManager)        │◄──── mDNS ──────────│ Discovery (mdns-sd, _usbmic._tcp)    │
+│ WifiLock LOW_LATENCY          │                      │ PairingStore (DPAPI)                 │
+└───────────────────────────────┘                      └──────────────────────────────────────┘
+```
+
+**Tek kod yolu:** USB de aynı v2 paket formatını kullanır. Fark sadece taşımadadır:
+USB'de paketler adb tünelindeki TCP üzerinden *uzunluk önekli* gider (kayıp yok → FEC
+kapalı, PCM codec), Wi-Fi'da UDP datagram olarak gider (Opus + FEC).
+
+---
+
+## 4. Protokol v2
+
+### 4.1 Kontrol kanalı (TCP, PC :5000)
+
+USB'de `127.0.0.1:5000` (adb reverse), Wi-Fi'da `<pc-ip>:5000`. Çerçeve:
+`u32 LE uzunluk` + UTF-8 JSON. Düşük frekanslı olduğu için JSON (hata ayıklaması kolay).
+
+İlk 4 bayt geriye uyumluluk için ayırt edicidir: `PMIC` → v1 (bugünkü USB istemcisi),
+`PMC2` → v2. PC bir süre ikisini de kabul eder.
+
+```
+Telefon → PC   PMC2
+Telefon → PC   {"t":"hello","v":2,"device_id":"…","device_name":"POCO X6 Pro",
+                "nonce_c":"<16B b64>","caps":{"codecs":["opus","pcm16"],"rates":[48000]}}
+PC → Telefon   {"t":"challenge","pc_id":"…","pc_name":"BERKAYPC","nonce_s":"<16B b64>",
+                "paired":true|false}
+Telefon → PC   {"t":"auth","mac":"<HMAC-SHA256(K, transcript)>"}          (eşleşmişse)
+PC → Telefon   {"t":"welcome","mac":"<HMAC-SHA256(K, transcript||'srv')>",
+                "udp_port":5001,"session_id":<u32>,
+                "config":{"codec":"opus","bitrate":96000,"fec":true,"frame_ms":10}}
+```
+
+- `transcript = "usbmic-v2" || device_id || pc_id || nonce_c || nonce_s`
+- **Oturum anahtarı:** `k_audio = HKDF-SHA256(ikm=K, salt=nonce_c||nonce_s, info="usbmic audio v2")[0..16]`
+- Karşılıklı kimlik doğrulama: telefon PC'nin `mac`'ini de doğrular (sahte PC'ye ses gitmez).
+- Eşleşmemiş cihaz **sadece USB'den** (peer `127.0.0.1` ve adb tüneli aktifken) eşleştirme
+  isteyebilir: `{"t":"pair_request"}` → PC `{"t":"pair","key":"<32B b64>","pc_id":…}`.
+  Wi-Fi'dan gelen eşleşmemiş bağlantı reddedilir (QR yolu hariç, bkz. 4.4).
+
+Oturum sırasında mesajlar:
+
+| Mesaj | Yön | Sıklık | İçerik |
+|---|---|---|---|
+| `ping` / `pong` | PC → T → PC | 1 s | `t_pc` yankısı → RTT ve saat ofseti (NTP tarzı) |
+| `report` | PC → T | 1 s | kayıp %, geç paket %, jitter p95, playout gecikmesi, PLC sayısı |
+| `config` | PC → T | gerektiğinde | bitrate / FEC / redundancy güncellemesi (adaptasyon, §6.3) |
+| `state` | T → PC | değişince | mute, kaynak modu, pil/ekran durumu (UI için) |
+| `bye` | iki yön | kapanışta | temiz kapanış |
+
+Kontrol TCP'si 3 s sessiz kalırsa oturum düşer; telefon 1 s sonra yeniden dener (bugünkü davranış).
+
+### 4.2 Ses paketi (UDP, PC :5001 — veya USB'de TCP içinde uzunluk önekli)
+
+```
+Offset  Boyut  Alan            Not
+0       1      version         2
+1       1      type            1 = audio, 2 = keepalive
+2       1      flags           bit0 = redundant frame var, bit1 = muted, bit2 = DTX
+3       1      codec           0 = pcm16, 1 = opus
+4       4      session_id      u32 LE (welcome'dan)
+8       4      seq             u32 LE, her pakette +1
+12      4      sample_index    u32 LE, ilk örneğin yakalama sayacındaki indeksi (48 kHz)
+16      …      ciphertext      AES-128-GCM( payload )
+…       16     tag             GCM tag
+```
+
+- **AAD** = ilk 16 bayt (başlık şifresiz ama değiştirilemez).
+- **Nonce (12 B)** = `session_id (4) || seq (4) || 0x00000000` — her paket için benzersiz,
+  ek bayt taşımaz. `seq` sarmadan önce (≈ 497 gün) yeni oturum açılır.
+- **Payload:** `u16 len1 || frame1 [|| u16 len2 || frame2(seq-1)]` — redundancy açıksa
+  önceki çerçevenin kopyası da taşınır (§6.2).
+- Boyut: başlık 16 + Opus ~120 + tag 16 ≈ **152 B/paket**, 100 paket/s ≈ **122 kbit/s**
+  (redundancy ile ≈ 220 kbit/s). Tek datagram, parçalanma yok.
+- **Replay koruması:** PC 1024'lük kayan pencere (bitmap) tutar; tekrar veya çok eski
+  `seq` sessizce atılır.
+- **DSCP:** telefon UDP soketinde `setTrafficClass(0xB8)` (EF) → Wi-Fi'da WMM **Voice**
+  erişim sınıfı: kalabalık ağda havaya daha önce çıkar.
+
+### 4.3 Keşif (mDNS)
+
+- PC: `_usbmic._tcp.local.` servisini duyurur; TXT: `id=<pc_id>`, `v=2`, `name=BERKAYPC`, `udp=5001`.
+- Telefon: `NsdManager` ile arar, **eşleştiği `pc_id`'yi** bulunca bağlanır.
+- Yedekler (sırayla): son bilinen IP'ler → kullanıcı tarafından girilmiş IP → (USB varsa) adb tüneli.
+- PC'nin birden fazla ağ arabirimi varsa (VPN/Tailscale/Hyper-V) yalnızca özel LAN arabirimlerinden duyurulur.
+
+### 4.4 Eşleştirme
+
+1. **USB ile (birincil, sıfır arayüz):** Telefon USB'den bağlıyken eşleşme yoksa otomatik
+   `pair_request`. PC 32 baytlık rastgele `K` üretir, ikisi de saklar. Kullanıcı hiçbir şey yapmaz.
+2. **QR ile (yedek):** PC penceresinde "Telefon eşle" → QR: `usbmic://pair?pc=<id>&h=<ip1,ip2>&p=5000&k=<K b64url>&exp=<unix>`.
+   QR 2 dk geçerli, tek kullanımlık. Telefon CameraX + zxing-core ile okur (Play Services gerekmez).
+- Saklama: PC'de `settings.json` içinde **Windows DPAPI** ile şifreli; telefonda Android
+  Keystore'daki bir AES anahtarıyla şifrelenmiş `SharedPreferences`.
+- Arayüz: PC'de "Eşleşmiş cihazlar" listesi (isim, son görülme, **Kaldır**). Telefonda "Eşleşmiş PC'ler".
+
+---
+
+## 5. Taşıma ve bağlantı yönetimi (telefon)
+
+`ConnectionManager` durum makinesi:
+
+```
+IDLE ─Başlat→ PICK
+PICK: USB tüneli cevap veriyor mu (127.0.0.1:5000, 300 ms)? ─evet→ USB
+      değilse mDNS/son IP ile eşleşmiş PC bulundu mu? ─evet→ WIFI
+      hiçbiri → SEARCHING (1 s'de bir tekrar)
+USB/WIFI: oturum düşerse → PICK
+WIFI + "USB'ye otomatik geç" açık + USB tüneli belirdi → yeni oturum USB'de
+```
+
+- **Geçiş anı:** yeni oturum = PC'de resampler sıfırlanır → ~30–60 ms'lik tek kısa boşluk.
+  Kabul edilebilir; dikişsiz geçiş (iki akışı çaprazlama) gereksiz karmaşıklık.
+- **Wi-Fi kilidi:** `WifiManager.createWifiLock(WIFI_MODE_FULL_LOW_LATENCY)` (API 29+),
+  yalnızca WIFI durumunda tutulur. Ekran kapalıyken Wi-Fi çipinin güç tasarrufu
+  (DTIM uyuması → 100–300 ms toplu gönderim) böylece engellenir — USB'de çözdüğümüz
+  "ekran kapalı toplu okuma" sorununun ağ tarafındaki karşılığı.
+- **Ağa bağlama:** soketler `ConnectivityManager` ile Wi-Fi `Network`'üne bağlanır
+  (`network.bindSocket`), mobil veriye kaçmaz.
+- Telefon tarafı gönderim: yakalama thread'i paketler, ayrı bir gönderim thread'i yok
+  (UDP `send` bloklamaz); USB'de TCP yazımı bugünkü gibi.
+
+---
+
+## 6. Alıcı tarafı (PC)
+
+### 6.1 Paket tamponu ve oynatma
+
+Bugünkü zincir korunur, önüne **paket tabanlı oynatma tamponu** eklenir:
+
+```
+UDP recv → decrypt/verify → replay check → PacketBuffer (seq ile sıralı, en çok 64 paket)
+                                              │
+              (çekme tabanlı) Decoder thread: ring doluluğu hedefin altındaysa
+                                              │ sıradaki seq var mı?
+                       ┌──────────────────────┼─────────────────────────┐
+                    var: decode           yok ama seq+1 var:          yok, bekleme süresi doldu:
+                                          seq+1'in FEC'inden kurtar   Opus PLC (gizleme)
+                                              │
+                                   PCM → ring → DriftResampler → … → VB-Cable
+```
+
+- **Bekleme süresi:** eksik paket için en çok `max(10 ms, jitter_p95)` beklenir; sonra gizlenir.
+  Geç gelen paket atılır (sayılır: "late").
+- **Hedef gecikme:** bugünkü `effective_target_ms` mantığı genişler:
+  `target = clamp(user_min, jitter_p95 × 1.2 + 10 ms, 200 ms)` — Wi-Fi varsayılan alt sınırı 40 ms.
+  Kayıp/jitter düşükse kendiliğinden küçülür.
+- **Sıra numarası atlaması** (telefon yeniden başladıysa / > 64 boşluk): tampon sıfırlanır.
+- `sample_index` ile boşluk tespiti kesin; DTX açılırsa sessizlik süresi de buradan bilinir.
+
+### 6.2 Kayıp telafisi katmanları
+
+| Katman | Maliyet | Ne kurtarır |
+|---|---|---|
+| Opus PLC | 0 bant | Tek kayıp ~duyulmaz, ardışık 3+ kayıpta "metalik" iz |
+| Opus in-band FEC (LBRR) | +%10–20 bit | Tek kayıplar neredeyse tam |
+| Uygulama redundancy (önceki çerçeve kopyası) | +%100 bit | Tek kayıplar birebir; patlama kayıpta yardımcı |
+
+Varsayılan: PLC + FEC açık, redundancy **adaptif** (aşağıda).
+
+### 6.3 Adaptasyon (PC → telefon `config`)
+
+PC her 1 s'de `report` gönderir; telefon kodlayıcıyı ayarlar:
+
+| Son 5 s kayıp | Bitrate | FEC `packet_loss_perc` | Redundancy |
+|---|---|---|---|
+| < %0.5 | 96 kbit/s | 2 | kapalı |
+| %0.5–3 | 80 kbit/s | 10 | kapalı |
+| %3–8 | 64 kbit/s | 20 | açık |
+| > %8 | 48 kbit/s | 30 | açık + UI uyarısı ("Ağ zayıf, 5 GHz önerilir") |
+
+Histerezis: yukarı geçiş hemen, aşağı geçiş 10 s stabil kaldıktan sonra.
+
+### 6.4 Gecikme ölçümü
+
+`ping/pong` ile RTT ve telefon↔PC saat ofseti hesaplanır (en düşük RTT'li örnekler alınır).
+`sample_index` + ofset → yakalamadan VB-Cable'a **tahmini uçtan uca gecikme** arayüzde
+gösterilir (bugünkü "Latency & diagnostics" bölümü).
+
+---
+
+## 7. Kodek
+
+- **Opus**, 48 kHz mono, 10 ms çerçeve (480 örnek), `OPUS_APPLICATION_RESTRICTED_LOWDELAY`
+  (algoritmik gecikme 2.5 ms), VBR, complexity 8, DTX kapalı (sürekli akış saat düzeltici için önemli).
+- Telefon: **libopus NDK ile** (mevcut `aaudio_capture.c` yanındaki CMake projesine
+  kaynak olarak eklenir; MediaCodec'in Opus kodlayıcısı FEC/complexity kontrolü vermez).
+- PC: libopus bağlaması (Rust `opus`/`audiopus` ailesi; statik derleme — **Faz 3'te
+  Windows MSVC derlemesi doğrulanacak**, gerekirse `cmake` ile libopus vendor edilir).
+- USB'de varsayılan `pcm16` (bant sorunu yok, sıfır kalite kaybı); ayarlardan Opus seçilebilir.
+- "Ham" kaynak modu + Wi-Fi: Opus 128 kbit/s'e çıkar (gürültü/oda sesi korunur).
+
+---
+
+## 8. Güvenlik özeti
+
+| Tehdit | Önlem |
+|---|---|
+| Ağdaki biri sesi dinler | AES-128-GCM, oturum başına HKDF ile türetilmiş anahtar |
+| Sahte telefon ses enjekte eder | Eşleşme anahtarı olmadan `auth` geçemez; UDP paketleri GCM tag'siz kabul edilmez |
+| Kayıt-tekrar (replay) | Oturum nonce'ları + `seq` kayan pencere |
+| Sahte PC (telefonun sesini çalmak) | Telefon PC'nin `welcome.mac`'ini doğrular |
+| Eşleştirme sırasında araya girme | USB yolu fiziksel erişim ister; QR tek kullanımlık ve 2 dk geçerli |
+| Anahtar sızıntısı (disk) | PC: DPAPI; telefon: Keystore ile şifreli |
+
+Kripto kütüphaneleri: Rust `aes-gcm`, `hkdf`, `hmac`, `sha2`, `rand`; Android `javax.crypto`
+(`AES/GCM/NoPadding`, donanım hızlandırmalı). Kendi kripto primitifimizi yazmıyoruz.
+
+---
+
+## 9. Platform gereksinimleri ve riskler
+
+| Risk | Etki | Önlem / Doğrulama |
+|---|---|---|
+| **Android yerel ağ izni** (yeni Android sürümlerinde LAN erişimi izin isteyebilir; targetSdk 37) | Bağlantı sessizce başarısız | Faz 1'de doğrula; gerekiyorsa izin akışını "Başlat" öncesine ekle |
+| Windows ağ profili "Ortak" | Gelen UDP/TCP engellenir | UI'da uyarı + "Özel yap" yönergesi; kurulumda güvenlik duvarı kuralı (yalnızca Özel profil) |
+| Windows Güvenlik Duvarı | İlk açılışta istem | `install-desktop.bat`: `netsh advfirewall … profile=private program=…usbmic.exe` (UAC) |
+| Misafir ağı / AP izolasyonu | Cihazlar birbirini göremez | Teşhis mesajı: "PC bulunamadı — aynı ağda mısınız, misafir ağı mı?" |
+| Router mDNS'i engeller | Keşif başarısız | Son IP + manuel IP yedeği |
+| PC de Wi-Fi'da | İki kablosuz atlama, gecikme ↑ | Öneri: PC kablolu; UI'da bağlantı türü bilgisi |
+| 2.4 GHz kalabalık ağ | Jitter/kayıp ↑ | Adaptasyon (§6.3) + uyarı |
+| HyperOS arka plan kısıtlaması | Ağ erişimi kesilir | Mevcut FGS + pil optimizasyonu muafiyeti; Faz 2'de ekran kapalı 30 dk testi |
+| libopus Windows derlemesi | Faz 3 gecikir | Ham PCM yolu önce biter; Opus ayrı faz |
+
+---
+
+## 10. Dosya planı
+
+### Masaüstü (`desktop-rust/src/`)
+
+| Dosya | Durum | İçerik |
+|---|---|---|
+| `proto.rs` | yeni | v2 başlık/payload kodlama, kontrol mesajları (serde), birim testleri |
+| `crypto.rs` | yeni | HKDF/HMAC/AES-GCM sarmalayıcı, replay penceresi |
+| `pairing.rs` | yeni | Eşleşmiş cihazlar, DPAPI ile saklama, QR içeriği üretimi |
+| `control.rs` | yeni | TCP :5000 kontrol sunucusu (v1/v2 ayrımı, auth, ping, report) |
+| `udp.rs` | yeni | UDP :5001 alıcı thread'i |
+| `playout.rs` | yeni | Paket tamponu, bekleme/gizleme kararı, istatistik (kayıp, geç, jitter p95) |
+| `codec.rs` | yeni | `Decoder` trait: `Pcm16`, `Opus` (decode, FEC, PLC) |
+| `discovery.rs` | yeni | `mdns-sd` ile duyuru |
+| `server.rs` | değişir | v1 yolu korunur; ortak "akışa PCM yaz" kısmı `playout` ile paylaşılır |
+| `resample.rs` | değişir | `effective_target_ms` jitter p95 tabanlı formüle genişler |
+| `ui.rs` / `tray.rs` | değişir | Bağlantı türü, ağ kalitesi, eşleşmiş cihazlar, QR penceresi |
+| `tools/` | yeni | `wifi_sender.py`: sahte telefon v2 (UDP), **kayıp/jitter/yeniden sıralama simülasyonu** |
+
+Yeni crate'ler: `aes-gcm`, `hkdf`, `hmac`, `sha2`, `rand`, `mdns-sd`, `qrcode`, `base64`,
+Opus bağlaması (Faz 3).
+
+### Android (`android-kotlin/app/src/main/`)
+
+| Dosya | Durum | İçerik |
+|---|---|---|
+| `…/net/Protocol2.kt` | yeni | v2 başlık, payload, kontrol mesajları (org.json) |
+| `…/net/Crypto.kt` | yeni | HKDF/HMAC/AES-GCM (javax.crypto) |
+| `…/net/ControlClient.kt` | yeni | Kontrol TCP, auth, ping/pong, report → encoder config |
+| `…/net/UdpTransport.kt` / `TcpTransport.kt` | yeni | `Transport` arayüzü; DSCP EF; `network.bindSocket` |
+| `…/net/ConnectionManager.kt` | yeni | §5 durum makinesi, Wi-Fi kilidi |
+| `…/net/Discovery.kt` | yeni | NsdManager ile `_usbmic._tcp` |
+| `…/pairing/PairingStore.kt` | yeni | Keystore ile şifreli saklama |
+| `…/pairing/QrScanActivity.kt` | yeni | CameraX + zxing-core |
+| `…/codec/OpusEncoder.kt` + `cpp/opus_jni.c` | yeni | libopus JNI |
+| `AudioStreamer.kt` | değişir | Socket mantığı `ConnectionManager`'a taşınır; yakalama döngüsü aynı |
+| `MainActivity.kt` | değişir | Bağlantı modu (Otomatik/USB/Wi-Fi), bulunan/eşleşmiş PC'ler, ağ kalitesi |
+| `AndroidManifest.xml` | değişir | `ACCESS_WIFI_STATE`, `CHANGE_WIFI_STATE`, `ACCESS_NETWORK_STATE`, `CAMERA` (QR), gerekirse yerel ağ izni |
+
+---
+
+## 11. Uygulama fazları
+
+Her faz kendi başına çalışır durumda biter, test edilir ve push'lanır.
+
+### Faz 0 — Ölçüm temeli (½ gün)
+- `tools/wifi_sender.py`: v2 paketleri + ağ bozucu (kayıp %, jitter dağılımı, yeniden sıralama, patlama kaybı).
+- `tools/analyze_wav.py`'ye gecikme ölçümü: PC'den periyodik "tık" + telefondan geri kayıt yerine,
+  `sample_index` + saat ofseti ile yazılımsal ölçüm.
+- **Kabul:** Simülatör ile 0/1/5 % kayıp senaryoları tekrarlanabilir şekilde üretilebiliyor.
+
+### Faz 1 — Protokol v2 + UDP + ham PCM (1.5 gün)
+- `proto.rs`, `udp.rs`, `playout.rs` (PLC = önceki çerçeveyi sönümleyerek tekrar), `control.rs` (henüz kriptosuz, sabit oturum).
+- Android: `Protocol2`, `UdpTransport`, `ControlClient`, manuel IP alanı (geçici).
+- Yerel ağ izni ve Windows güvenlik duvarı davranışını **doğrula**.
+- **Kabul:** Manuel IP ile Wi-Fi'da ses geliyor; simülatörde %1 kayıpta kesinti yok, takılma yok; USB v1 bozulmadı.
+
+### Faz 2 — Wi-Fi kilidi + ekran kapalı + gecikme ölçümü (1 gün)
+- `WifiLock LOW_LATENCY`, DSCP EF, `bindSocket`; ping/pong, saat ofseti, UI'da gecikme.
+- **Kabul:** Ekran kapalı 30 dk, 5 GHz: paket arası max boşluk < 40 ms (p99), duyulur kesinti yok; medyan gecikme ölçülüp rapora yazıldı.
+
+### Faz 3 — Opus + FEC + adaptasyon (2 gün)
+- libopus: Android NDK + PC Rust bağlaması; `codec.rs`, `OpusEncoder.kt`.
+- FEC kurtarma yolu, redundancy, `report`/`config` adaptasyonu.
+- **Kabul:** Simülatörde %5 rastgele kayıpta PLC olayı ≤ %0.5, %10 kayıpta anlaşılır konuşma; bant 96 kbit/s'te ~122 kbit/s.
+
+### Faz 4 — Güvenlik + eşleştirme + keşif (2 gün)
+- `crypto.rs`/`Crypto.kt`, karşılıklı auth, replay penceresi; USB ile otomatik eşleştirme; DPAPI/Keystore saklama.
+- mDNS duyuru/keşif; son IP yedeği; QR eşleştirme.
+- **Kabul:** Eşleşmemiş cihaz Wi-Fi'dan reddediliyor; değiştirilmiş/tekrarlanmış paketler atılıyor (birim + simülatör testi);
+  telefon "Başlat" → PC'yi IP girmeden buluyor.
+
+### Faz 5 — USB/Wi-Fi birleşimi + arayüz (1 gün)
+- `ConnectionManager` durum makinesi, USB'de de v2 (TCP içinde uzunluk önekli), USB'ye otomatik geçiş.
+- PC: bağlantı türü, ağ kalitesi, eşleşmiş cihazlar, tepsi ipucunda "Wi-Fi"/"USB". Telefon: mod seçimi, PC listesi, ağ uyarıları.
+- v1 desteği bir sürüm daha korunur, sonra kaldırılır.
+- **Kabul:** Kablo tak/çıkar sırasında otomatik geçiş, tek kısa (< 100 ms) boşluk; USB gecikmesi v1 ile aynı.
+
+### Faz 6 — Sertleştirme (1 gün)
+- Uzun süre testi (2 saat, ekran kapalı), ağ değişimi (Wi-Fi kapat/aç, farklı AP), PC uyku/uyanma.
+- Pil ölçümü: 1 saat aktarım, ekran kapalı, Wi-Fi vs USB.
+- README ve `PROTOCOL.md` v2 güncellemesi.
+- **Kabul:** §1'deki H1–H6 ölçütleri raporlandı.
+
+**Toplam tahmin:** ~9–10 iş günü (ajan zamanı; telefonla yapılan testler hariç).
+
+---
+
+## 12. Test stratejisi
+
+| Seviye | Ne | Nasıl |
+|---|---|---|
+| Birim (Rust) | Başlık kodlama, replay penceresi, GCM tur testi, playout karar mantığı, adaptasyon tablosu | `cargo test` |
+| Birim (Kotlin) | Paket/kontrol mesajı biçimi, HKDF test vektörleri (Rust ile **çapraz** aynı vektörler) | `gradlew testDebugUnitTest` |
+| Bileşen | PC + `wifi_sender.py` (kayıp/jitter senaryoları) → CABLE Output kaydı → `analyze_wav.py` | otomatik script |
+| Cihaz | Gerçek telefon, ekran açık/kapalı, 2.4/5 GHz, `cmd power sleep` ile ekran kontrolü | `adb` + loglar (`stats …`) |
+| Güvenlik | Değiştirilmiş başlık, yanlış anahtar, tekrar paket, eşleşmemiş cihaz | simülatörde negatif testler |
+
+---
+
+## 13. Açık sorular (Faz 1 öncesi netleşecek)
+
+1. Varsayılan Wi-Fi jitter alt sınırı 40 ms mi, yoksa "Düşük gecikme / Dengeli / Kararlı" ön ayarları mı?
+2. QR eşleştirme ilk sürümde gerekli mi, yoksa USB eşleştirme yeterli mi? (CameraX + kamera izni ekler.)
+3. Ham PCM'i Wi-Fi'da seçilebilir bırakalım mı? (5 GHz'de çalışır ama kayıp telafisi yok.)

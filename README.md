@@ -39,6 +39,7 @@ Phone mic --AudioRecord--> TCP 127.0.0.1:5000 --adb reverse (USB)--> PC app --cp
 | `android-kotlin/` | Android app: Compose UI, foreground service, `AudioRecord` streamer |
 | `docs/PROTOCOL.md` | Wire protocol (16-byte hello + `PMOK`/`PMER` reply + raw PCM) |
 | `docs/PLAN.md` | Original design notes (Turkish) |
+| `docs/WIFI_PLAN.md` | Wi-Fi support: design and implementation plan (Turkish, not implemented yet) |
 | `tools/sine_sender.py` | Fake phone for testing the desktop side without a device |
 | `tools/install-desktop.bat` | Build the release exe, install it to `dist\`, and (re)start it |
 
