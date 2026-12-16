@@ -331,8 +331,23 @@ impl eframe::App for App {
     }
 }
 
+fn init_logging() {
+    let mut b = env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info"));
+    // Release builds have no console (windows_subsystem), so log to a file
+    // that users can attach to bug reports.
+    if !cfg!(debug_assertions) {
+        if let Some(dir) = std::env::var_os("LOCALAPPDATA").map(|d| std::path::PathBuf::from(d).join("usbmic")) {
+            let _ = std::fs::create_dir_all(&dir);
+            if let Ok(f) = std::fs::File::create(dir.join("usbmic.log")) {
+                b.target(env_logger::Target::Pipe(Box::new(f)));
+            }
+        }
+    }
+    b.init();
+}
+
 fn main() -> eframe::Result {
-    env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info")).init();
+    init_logging();
 
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()

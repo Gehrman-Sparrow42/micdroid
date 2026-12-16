@@ -65,10 +65,7 @@ fn poll_once(adb: &PathBuf) -> Result<AdbStatus> {
             continue;
         }
         let list = run(adb, &["-s", &serial, "reverse", "--list"])?;
-        let list = String::from_utf8_lossy(&list.stdout);
-        let present = list
-            .lines()
-            .any(|l| l.split_whitespace().skip(1).take(2).all(|w| w == spec));
+        let present = reverse_present(&String::from_utf8_lossy(&list.stdout), &spec);
         if !present {
             let r = run(adb, &["-s", &serial, "reverse", &spec, &spec])?;
             if !r.status.success() {
@@ -87,6 +84,14 @@ fn poll_once(adb: &PathBuf) -> Result<AdbStatus> {
     } else {
         Ok(AdbStatus::Tunneled(tunneled))
     }
+}
+
+/// True if `adb reverse --list` output contains `<transport> <spec> <spec>`.
+pub fn reverse_present(list: &str, spec: &str) -> bool {
+    list.lines().any(|l| {
+        let words: Vec<&str> = l.split_whitespace().collect();
+        words.len() >= 3 && words[1] == spec && words[2] == spec
+    })
 }
 
 /// Parse `adb devices` output into (serial, state) pairs.
@@ -172,5 +177,15 @@ mod tests {
             ]
         );
         assert!(parse_devices("List of devices attached\n\n").is_empty());
+    }
+
+    #[test]
+    fn detects_reverse_entries() {
+        assert!(reverse_present("UsbFfs tcp:5000 tcp:5000\r\n\r\n", "tcp:5000"));
+        // Regression: blank lines in an empty list must not count as present.
+        assert!(!reverse_present("", "tcp:5000"));
+        assert!(!reverse_present("\r\n", "tcp:5000"));
+        assert!(!reverse_present("\n\n", "tcp:5000"));
+        assert!(!reverse_present("UsbFfs tcp:5001 tcp:5001\n", "tcp:5000"));
     }
 }
