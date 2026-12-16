@@ -15,16 +15,25 @@ Phone mic --AudioRecord--> TCP 127.0.0.1:5000 --adb reverse (USB)--> PC app --cp
 * The phone keeps streaming with the screen off (microphone foreground service and wake lock).
 * Unplugging or replugging the cable and restarting either app reconnects
   automatically. The PC app re-creates the `adb reverse` tunnel by itself.
+* The PC app lives in the notification area (tray) and starts with Windows. The
+  icon colour shows the state: grey = no phone, amber = waiting, green = streaming,
+  red = muted or error. Left click opens the window; right click opens a menu with
+  Mute, Start with Windows, and Quit.
+* Optional processing, off by default and free when off:
+  * **Noise gate**: silences the mic below a threshold.
+  * **Hard limiter**: Premiere-style input boost, maximum amplitude, and release,
+    with 5 ms look-ahead. The output never exceeds the ceiling.
 
 ## Components
 
 | Folder | What |
 |---|---|
-| `desktop-rust/` | Windows receiver: egui window, TCP server, ADB watcher, audio output |
+| `desktop-rust/` | Windows receiver: tray icon, egui window, TCP server, ADB watcher, DSP, audio output |
 | `android-kotlin/` | Android app: Compose UI, foreground service, `AudioRecord` streamer |
 | `docs/PROTOCOL.md` | Wire protocol (16-byte hello + `PMOK`/`PMER` reply + raw PCM) |
 | `docs/PLAN.md` | Original design notes (Turkish) |
 | `tools/sine_sender.py` | Fake phone for testing the desktop side without a device |
+| `tools/install-desktop.bat` | Build the release exe, install it to `dist\`, and (re)start it |
 
 ## Setup
 
@@ -34,12 +43,12 @@ Phone mic --AudioRecord--> TCP 127.0.0.1:5000 --adb reverse (USB)--> PC app --cp
 2. Make sure `adb` is available: on `PATH`, next to `usbmic.exe`, in
    `%LOCALAPPDATA%\Android\Sdk\platform-tools`, or installed via
    `winget install Google.PlatformTools`.
-3. Build and run:
-   ```sh
-   cd desktop-rust
-   cargo build --release
-   target\release\usbmic.exe
-   ```
+3. Build, install, and start it with `tools\install-desktop.bat`. This copies
+   the exe to `dist\usbmic.exe`, which the "Start with Windows" entry points at,
+   so later rebuilds do not clash with the running copy. Closing the window
+   keeps the app running in the tray; use **Quit** (window or tray menu) to stop it.
+   Settings are stored in `%LOCALAPPDATA%\usbmic\settings.json` and the log in
+   `usbmic.log` in the same folder.
 4. In Discord, OBS, or any other app, choose **CABLE Output (VB-Audio Virtual Cable)** as the
    microphone.
 

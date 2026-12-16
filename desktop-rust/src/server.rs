@@ -11,6 +11,7 @@ use anyhow::{bail, Context, Result};
 use ringbuf::traits::{Observer, Producer};
 use ringbuf::HeapProd;
 
+use crate::dsp::{Gate, Limiter};
 use crate::state::{ClientInfo, Shared};
 
 pub const PORT: u16 = 5000;
@@ -175,6 +176,9 @@ fn receive_loop(
     let mut buf = vec![0u8; 8192];
     let mut pending = 0usize; // bytes of a partial frame kept at buf[0..pending]
     let mut mono: Vec<f32> = Vec::with_capacity(4096);
+    // Optional processors: allocated only while switched on.
+    let mut gate: Option<Gate> = None;
+    let mut limiter: Option<Limiter> = None;
 
     loop {
         let n = match stream.read(&mut buf[pending..]) {
@@ -194,18 +198,54 @@ fn receive_loop(
 
         let gain = shared.gain.get();
         let muted = shared.muted.load(Ordering::Relaxed);
-        let mut peak = 0f32;
+        let rate = hello.sample_rate;
+
+        let gate_threshold = shared.gate_threshold.get();
+        if shared.gate_enabled.load(Ordering::Relaxed) {
+            gate.get_or_insert_with(|| Gate::new(rate));
+        } else {
+            gate = None;
+        }
+        let boost = shared.limiter_boost.get();
+        let ceiling_db = shared.limiter_ceiling_db.get();
+        let release_ms = shared.limiter_release_ms.get();
+        if shared.limiter_enabled.load(Ordering::Relaxed) {
+            limiter
+                .get_or_insert_with(|| Limiter::new(rate, ceiling_db, release_ms))
+                .set_params(ceiling_db, release_ms);
+        } else {
+            limiter = None;
+        }
+
+        let mut in_peak = 0f32;
+        let mut out_peak = 0f32;
         mono.clear();
         for frame in buf[..whole].chunks_exact(frame_bytes) {
             let mut s = 0f32;
             for c in 0..ch {
                 s += i16::from_le_bytes([frame[2 * c], frame[2 * c + 1]]) as f32;
             }
-            let v = (s / ch as f32 / 32768.0 * gain).clamp(-1.0, 1.0);
-            peak = peak.max(v.abs());
+            let mut v = s / ch as f32 / 32768.0 * gain;
+            in_peak = in_peak.max(v.abs());
+            if let Some(g) = gate.as_mut() {
+                v = g.process(v, gate_threshold);
+            }
+            if let Some(l) = limiter.as_mut() {
+                v = l.process(v * boost);
+            }
+            let v = v.clamp(-1.0, 1.0);
+            out_peak = out_peak.max(v.abs());
             mono.push(if muted { 0.0 } else { v });
         }
-        shared.level_peak.fetch_max(peak);
+        shared.level_peak.fetch_max(in_peak.min(1.0));
+        shared.out_peak.fetch_max(out_peak);
+        match limiter.as_mut() {
+            Some(l) => shared.limiter_reduction_db.fetch_max(l.take_reduction_db().max(0.0)),
+            None => shared.limiter_reduction_db.set(0.0),
+        }
+        shared
+            .gate_open
+            .store(gate.as_ref().is_some_and(Gate::is_open), Ordering::Relaxed);
 
         let free = prod.vacant_len();
         let take = mono.len().min(free);

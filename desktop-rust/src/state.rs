@@ -66,9 +66,21 @@ pub struct Shared {
     pub gain: AtomicF32, // linear
     pub muted: AtomicBool,
     pub target_ms: AtomicF32,
+    pub gate_enabled: AtomicBool,
+    pub gate_threshold: AtomicF32, // linear
+    pub limiter_enabled: AtomicBool,
+    pub limiter_boost: AtomicF32, // linear
+    pub limiter_ceiling_db: AtomicF32,
+    pub limiter_release_ms: AtomicF32,
 
     // --- telemetry (workers -> UI)
-    pub level_peak: AtomicF32, // linear 0..1, decays in UI
+    /// Peak after the gain stage, before gate/limiter (linear, reset by UI).
+    pub level_peak: AtomicF32,
+    /// Peak of what is actually sent to the output (linear, reset by UI).
+    pub out_peak: AtomicF32,
+    /// Largest limiter gain reduction in dB since the UI last read it.
+    pub limiter_reduction_db: AtomicF32,
+    pub gate_open: AtomicBool,
     pub fill_ms: AtomicF32,
     pub ratio_ppm: AtomicF32,
     pub underruns: AtomicU64,
@@ -89,12 +101,22 @@ pub struct Shared {
 }
 
 impl Shared {
-    pub fn new(gain: f32, muted: bool, target_ms: f32) -> Self {
+    /// Controls start at neutral values; call `Settings::apply` afterwards.
+    pub fn new() -> Self {
         Self {
-            gain: AtomicF32::new(gain),
-            muted: AtomicBool::new(muted),
-            target_ms: AtomicF32::new(target_ms),
+            gain: AtomicF32::new(1.0),
+            muted: AtomicBool::new(false),
+            target_ms: AtomicF32::new(30.0),
+            gate_enabled: AtomicBool::new(false),
+            gate_threshold: AtomicF32::new(0.0),
+            limiter_enabled: AtomicBool::new(false),
+            limiter_boost: AtomicF32::new(1.0),
+            limiter_ceiling_db: AtomicF32::new(-1.0),
+            limiter_release_ms: AtomicF32::new(100.0),
             level_peak: AtomicF32::new(0.0),
+            out_peak: AtomicF32::new(0.0),
+            limiter_reduction_db: AtomicF32::new(0.0),
+            gate_open: AtomicBool::new(false),
             fill_ms: AtomicF32::new(0.0),
             ratio_ppm: AtomicF32::new(0.0),
             underruns: AtomicU64::new(0),

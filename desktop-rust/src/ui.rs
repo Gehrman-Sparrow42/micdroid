@@ -1,0 +1,427 @@
+//! The settings / status window. It only exists while open: closing it
+//! destroys the window (no GPU or CPU cost) while the engine and the tray
+//! icon keep running.
+
+use std::sync::atomic::Ordering;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use eframe::egui::{self, Color32};
+
+use crate::audio;
+use crate::controller::Controller;
+use crate::dsp::{db_to_lin, LIMITER_LOOKAHEAD_MS};
+use crate::icon_draw::{render_icon, ICON_BLUE};
+use crate::server;
+use crate::settings::Settings;
+use crate::state::{AdbStatus, OutputStatus};
+
+const GREEN: Color32 = Color32::from_rgb(60, 200, 90);
+const AMBER: Color32 = Color32::from_rgb(230, 180, 40);
+const RED: Color32 = Color32::from_rgb(220, 70, 60);
+
+/// A peak meter with smoothing and peak hold.
+#[derive(Default)]
+struct Meter {
+    level: f32,
+    hold: f32,
+    hold_until: Option<Instant>,
+}
+
+impl Meter {
+    fn feed(&mut self, peak: f32) {
+        self.level = if peak > self.level { peak } else { self.level * 0.85 };
+        let now = Instant::now();
+        if peak >= self.hold || self.hold_until.is_none_or(|t| now > t) {
+            self.hold = peak.max(self.level);
+            self.hold_until = Some(now + Duration::from_millis(1200));
+        }
+    }
+}
+
+pub struct App {
+    ctl: Arc<Controller>,
+    devices: Vec<String>,
+    input: Meter,
+    output: Meter,
+    reduction_db: f32,
+    last_bytes: u64,
+    last_rate_check: Instant,
+    kbps: f32,
+    /// Settings changed but not yet written to disk (waiting for the slider
+    /// drag to end).
+    dirty: bool,
+    autostart_error: Option<String>,
+}
+
+/// Open the window and block until the user closes it.
+pub fn run(ctl: Arc<Controller>) -> eframe::Result {
+    let icon = egui::IconData { rgba: render_icon(64, ICON_BLUE), width: 64, height: 64 };
+    let options = eframe::NativeOptions {
+        viewport: egui::ViewportBuilder::default()
+            .with_title("USB Mic")
+            .with_icon(Arc::new(icon))
+            .with_inner_size([600.0, 640.0])
+            .with_min_inner_size([480.0, 420.0]),
+        centered: true,
+        ..Default::default()
+    };
+    eframe::run_native("usbmic", options, Box::new(move |cc| Ok(Box::new(App::new(cc, ctl)))))
+}
+
+impl App {
+    fn new(cc: &eframe::CreationContext<'_>, ctl: Arc<Controller>) -> Self {
+        #[cfg(windows)]
+        {
+            use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+            if let Ok(h) = cc.window_handle() {
+                if let RawWindowHandle::Win32(w) = h.as_raw() {
+                    ctl.window.store(w.hwnd.get(), Ordering::Release);
+                }
+            }
+        }
+        #[cfg(not(windows))]
+        let _ = cc;
+        let last_bytes = ctl.shared.bytes_received.load(Ordering::Relaxed);
+        Self {
+            devices: ctl.output_devices(),
+            ctl,
+            input: Meter::default(),
+            output: Meter::default(),
+            reduction_db: 0.0,
+            last_bytes,
+            last_rate_check: Instant::now(),
+            kbps: 0.0,
+            dirty: false,
+            autostart_error: None,
+        }
+    }
+
+    fn update_telemetry(&mut self) {
+        let sh = &self.ctl.shared;
+        self.input.feed(sh.level_peak.swap(0.0));
+        self.output.feed(sh.out_peak.swap(0.0));
+        let gr = sh.limiter_reduction_db.swap(0.0);
+        self.reduction_db = if gr > self.reduction_db { gr } else { self.reduction_db * 0.9 };
+        let now = Instant::now();
+        if now.duration_since(self.last_rate_check) >= Duration::from_secs(1) {
+            let b = sh.bytes_received.load(Ordering::Relaxed);
+            let dt = now.duration_since(self.last_rate_check).as_secs_f32();
+            self.kbps = b.saturating_sub(self.last_bytes) as f32 / 1024.0 / dt;
+            self.last_bytes = b;
+            self.last_rate_check = now;
+        }
+    }
+}
+
+fn status_dot(ui: &mut egui::Ui, ok: Option<bool>) {
+    let color = match ok {
+        Some(true) => GREEN,
+        Some(false) => RED,
+        None => AMBER,
+    };
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(12.0, 12.0), egui::Sense::hover());
+    ui.painter().circle_filled(rect.center(), 5.0, color);
+}
+
+/// Horizontal -60..0 dBFS meter with an optional marker line (threshold or
+/// ceiling).
+fn level_meter(ui: &mut egui::Ui, label: &str, m: &Meter, grey: bool, marker: Option<f32>) {
+    let to_x = |lin: f32| {
+        let db = 20.0 * lin.max(1e-5).log10();
+        ((db + 60.0) / 60.0).clamp(0.0, 1.0)
+    };
+    ui.horizontal(|ui| {
+        ui.add_sized([52.0, 18.0], egui::Label::new(label));
+        let width = ui.available_width();
+        let (rect, _) = ui.allocate_exact_size(egui::vec2(width, 18.0), egui::Sense::hover());
+        let p = ui.painter();
+        p.rect_filled(rect, 3.0, ui.visuals().extreme_bg_color);
+        let fill = rect.with_max_x(rect.min.x + rect.width() * to_x(m.level));
+        let color = if grey {
+            Color32::GRAY
+        } else if m.level > 0.89 {
+            RED
+        } else if m.level > 0.5 {
+            AMBER
+        } else {
+            GREEN
+        };
+        p.rect_filled(fill, 3.0, color);
+        let hx = rect.min.x + rect.width() * to_x(m.hold);
+        p.line_segment(
+            [egui::pos2(hx, rect.min.y), egui::pos2(hx, rect.max.y)],
+            egui::Stroke::new(2.0, ui.visuals().text_color()),
+        );
+        if let Some(lin) = marker {
+            let mx = rect.min.x + rect.width() * to_x(lin);
+            p.line_segment(
+                [egui::pos2(mx, rect.min.y - 2.0), egui::pos2(mx, rect.max.y + 2.0)],
+                egui::Stroke::new(2.0, Color32::from_rgb(80, 150, 255)),
+            );
+        }
+        let db = 20.0 * m.level.max(1e-5).log10();
+        p.text(
+            rect.right_center() - egui::vec2(6.0, 0.0),
+            egui::Align2::RIGHT_CENTER,
+            if m.level < 1e-4 { "-inf dB".to_string() } else { format!("{db:.0} dB") },
+            egui::FontId::monospace(11.0),
+            ui.visuals().text_color(),
+        );
+    });
+}
+
+impl eframe::App for App {
+    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        self.update_telemetry();
+        ui.ctx().request_repaint_after(Duration::from_millis(33));
+
+        let sh = self.ctl.shared.clone();
+        let adb = sh.adb.lock().unwrap().clone();
+        let client = sh.client.lock().unwrap().clone();
+        let output = sh.output.lock().unwrap().clone();
+        let server_err = sh.server_error.lock().unwrap().clone();
+
+        // Work on a copy; anything changed is pushed back below.
+        let before = self.ctl.settings();
+        let mut s = before.clone();
+
+        egui::CentralPanel::default().show(ui, |ui| {
+            egui::ScrollArea::vertical().show(ui, |ui| {
+                ui.heading("USB Mic");
+                ui.add_space(6.0);
+                status_grid(ui, &adb, &client, &output, &server_err, self.kbps);
+
+                if let OutputStatus::Running { device, .. } = &output {
+                    if !device.contains(audio::PREFERRED_DEVICE) {
+                        ui.colored_label(
+                            AMBER,
+                            "VB-Cable \"CABLE Input\" not selected - other apps won't see this as a mic.",
+                        );
+                    } else {
+                        ui.weak("In Discord/OBS/etc. pick \"CABLE Output (VB-Audio Virtual Cable)\" as the microphone.");
+                    }
+                }
+
+                ui.separator();
+                self.device_row(ui, &mut s);
+
+                ui.add_space(4.0);
+                ui.horizontal(|ui| {
+                    ui.label("Gain");
+                    ui.add(egui::Slider::new(&mut s.gain_db, -20.0..=30.0).suffix(" dB"));
+                    let label = if s.muted { "Muted" } else { "Mute" };
+                    ui.toggle_value(&mut s.muted, label);
+                });
+
+                ui.add_space(4.0);
+                let gate_marker = s.gate_enabled.then(|| db_to_lin(s.gate_threshold_db));
+                level_meter(ui, "Input", &self.input, s.muted, gate_marker);
+                let ceil_marker = s.limiter_enabled.then(|| db_to_lin(s.limiter_ceiling_db));
+                level_meter(ui, "Output", &self.output, s.muted, ceil_marker);
+
+                ui.separator();
+                processing_section(ui, &mut s, sh.gate_open.load(Ordering::Relaxed), self.reduction_db);
+
+                ui.separator();
+                ui.collapsing("Latency & diagnostics", |ui| {
+                    ui.horizontal(|ui| {
+                        ui.label("Jitter buffer target");
+                        ui.add(egui::Slider::new(&mut s.target_ms, 10.0..=150.0).suffix(" ms"));
+                    });
+                    egui::Grid::new("diag").num_columns(2).show(ui, |ui| {
+                        ui.label("Buffer fill");
+                        ui.label(format!("{:.1} ms", sh.fill_ms.get()));
+                        ui.end_row();
+                        ui.label("Drift correction");
+                        ui.label(format!("{:+.0} ppm", sh.ratio_ppm.get()));
+                        ui.end_row();
+                        ui.label("Underruns");
+                        ui.label(sh.underruns.load(Ordering::Relaxed).to_string());
+                        ui.end_row();
+                        ui.label("Overfill skips");
+                        ui.label(sh.overfill_skips.load(Ordering::Relaxed).to_string());
+                        ui.end_row();
+                        ui.label("Dropped (ring full)");
+                        ui.label(sh.overflow_drops.load(Ordering::Relaxed).to_string());
+                        ui.end_row();
+                    });
+                });
+
+                ui.separator();
+                self.app_section(ui, &before);
+            });
+        });
+
+        // Apply edits immediately; write to disk once the mouse is released
+        // so dragging a slider doesn't rewrite the file 60 times a second.
+        if s != before {
+            // "Start with Windows" is applied directly by app_section; take
+            // its current value so this write doesn't revert it.
+            s.autostart = self.ctl.settings().autostart;
+            self.ctl.set_settings(s);
+            self.dirty = true;
+        }
+        if self.dirty && !ui.ctx().input(|i| i.pointer.any_down()) {
+            self.ctl.save();
+            self.dirty = false;
+        }
+    }
+}
+
+impl App {
+    fn device_row(&mut self, ui: &mut egui::Ui, s: &mut Settings) {
+        ui.horizontal(|ui| {
+            ui.label("Output device");
+            let current = s.device.clone().unwrap_or_else(|| "Auto (VB-Cable)".into());
+            egui::ComboBox::from_id_salt("device")
+                .selected_text(current)
+                .width(320.0)
+                .show_ui(ui, |ui| {
+                    ui.selectable_value(&mut s.device, None, "Auto (VB-Cable)");
+                    for d in &self.devices {
+                        ui.selectable_value(&mut s.device, Some(d.clone()), d);
+                    }
+                });
+            if ui.button("Refresh").on_hover_text("Re-scan output devices").clicked() {
+                self.devices = self.ctl.output_devices();
+            }
+        });
+    }
+
+    fn app_section(&mut self, ui: &mut egui::Ui, s: &Settings) {
+        ui.horizontal(|ui| {
+            let mut autostart = s.autostart;
+            if ui
+                .checkbox(&mut autostart, "Start with Windows (in the tray)")
+                .changed()
+            {
+                self.autostart_error = self
+                    .ctl
+                    .set_autostart(autostart)
+                    .err()
+                    .map(|e| format!("{e:#}"));
+            }
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if ui
+                    .button("Quit USB Mic")
+                    .on_hover_text("Stop streaming and remove the tray icon")
+                    .clicked()
+                {
+                    self.ctl.quit();
+                }
+            });
+        });
+        if let Some(e) = &self.autostart_error {
+            ui.colored_label(RED, e);
+        }
+        ui.weak("Closing this window keeps USB Mic running in the tray (bottom-right). Use Quit to stop it.");
+    }
+}
+
+fn status_grid(
+    ui: &mut egui::Ui,
+    adb: &AdbStatus,
+    client: &Option<crate::state::ClientInfo>,
+    output: &OutputStatus,
+    server_err: &Option<String>,
+    kbps: f32,
+) {
+    egui::Grid::new("status").num_columns(3).spacing([8.0, 6.0]).show(ui, |ui| {
+        let (ok, text) = match adb {
+            AdbStatus::Starting => (None, "starting...".to_string()),
+            AdbStatus::NotFound => (Some(false), "adb.exe not found".to_string()),
+            AdbStatus::NoDevice => {
+                (Some(false), "no device - plug in phone, enable USB debugging".to_string())
+            }
+            AdbStatus::Unauthorized(s) => (None, format!("accept the prompt on the phone ({s})")),
+            AdbStatus::Tunneled(d) => (Some(true), format!("tunnel ready ({})", d.join(", "))),
+            AdbStatus::Error(e) => (Some(false), e.clone()),
+        };
+        status_dot(ui, ok);
+        ui.label("ADB");
+        ui.label(text);
+        ui.end_row();
+
+        let (ok, text) = if let Some(e) = server_err {
+            (Some(false), e.clone())
+        } else if let Some(c) = client {
+            let ch = if c.channels == 1 { "mono" } else { "stereo" };
+            (Some(true), format!("streaming {} Hz {ch} - {kbps:.0} KB/s", c.sample_rate))
+        } else {
+            (None, format!("waiting on 127.0.0.1:{} - press Start in the app", server::PORT))
+        };
+        status_dot(ui, ok);
+        ui.label("Phone");
+        ui.label(text);
+        ui.end_row();
+
+        let (ok, text) = match output {
+            OutputStatus::Closed => (None, "opening...".to_string()),
+            OutputStatus::Running { device, sample_rate, channels } => {
+                let ok = if device.contains(audio::PREFERRED_DEVICE) { Some(true) } else { None };
+                (ok, format!("{device} - {sample_rate} Hz - {channels} ch"))
+            }
+            OutputStatus::Error(e) => (Some(false), e.clone()),
+        };
+        status_dot(ui, ok);
+        ui.label("Output");
+        ui.label(text);
+        ui.end_row();
+    });
+}
+
+fn processing_section(ui: &mut egui::Ui, s: &mut Settings, gate_open: bool, reduction_db: f32) {
+    ui.label(egui::RichText::new("Processing").strong());
+    ui.weak("Both are off by default and use no CPU or memory while off.");
+    ui.add_space(4.0);
+
+    // Noise gate
+    ui.horizontal(|ui| {
+        ui.checkbox(&mut s.gate_enabled, "Noise gate")
+            .on_hover_text("Silences the mic while your level stays below the threshold (background hum, keyboard, fans).");
+        if s.gate_enabled {
+            let (c, t) = if gate_open { (GREEN, "open") } else { (Color32::GRAY, "closed") };
+            ui.colored_label(c, t);
+        }
+    });
+    ui.add_enabled_ui(s.gate_enabled, |ui| {
+        egui::Grid::new("gate").num_columns(2).show(ui, |ui| {
+            ui.label("    Threshold");
+            ui.add(egui::Slider::new(&mut s.gate_threshold_db, -80.0..=-10.0).suffix(" dB"))
+                .on_hover_text("Blue line on the Input meter. Set it just above your background noise.");
+            ui.end_row();
+        });
+    });
+
+    ui.add_space(6.0);
+
+    // Hard limiter
+    ui.horizontal(|ui| {
+        ui.checkbox(&mut s.limiter_enabled, "Hard limiter").on_hover_text(format!(
+            "Boosts quiet speech and never lets the output exceed Maximum amplitude. Adds {LIMITER_LOOKAHEAD_MS:.0} ms of latency while on."
+        ));
+        if s.limiter_enabled {
+            let c = if reduction_db > 6.0 { AMBER } else { ui.visuals().text_color() };
+            ui.colored_label(c, format!("reduction {reduction_db:.1} dB"));
+        }
+    });
+    ui.add_enabled_ui(s.limiter_enabled, |ui| {
+        egui::Grid::new("limiter").num_columns(2).show(ui, |ui| {
+            ui.label("    Input boost");
+            ui.add(egui::Slider::new(&mut s.limiter_boost_db, 0.0..=24.0).suffix(" dB"));
+            ui.end_row();
+            ui.label("    Maximum amplitude");
+            ui.add(egui::Slider::new(&mut s.limiter_ceiling_db, -20.0..=0.0).suffix(" dB"))
+                .on_hover_text("Blue line on the Output meter.");
+            ui.end_row();
+            ui.label("    Release");
+            ui.add(
+                egui::Slider::new(&mut s.limiter_release_ms, 10.0..=500.0)
+                    .suffix(" ms")
+                    .logarithmic(true),
+            );
+            ui.end_row();
+        });
+    });
+}
