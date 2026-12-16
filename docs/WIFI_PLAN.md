@@ -1,6 +1,8 @@
 # Wi-Fi Desteği: Tasarım ve Uygulama Planı
 
-> Durum: **Plan** (henüz uygulanmadı). Hedef sürüm: protokol v2, masaüstü 0.3, Android 0.3.
+> Durum: **Plan onaylandı** (henüz uygulanmadı). Hedef sürüm: protokol v2, masaüstü 0.3, Android 0.3.
+> Kararlar: gecikme ön ayarları seçilebilir (§6.5), QR eşleştirme ilk sürümde var (§4.4),
+> ham PCM Wi-Fi'da seçenek olarak kalıyor (§7).
 > Bu belge USB sürümünün (protokol v1, `docs/PROTOCOL.md`) üzerine kurulur; mevcut
 > ses zinciri (yakalama → drift düzeltici → limiter/gate → VB-Cable) korunur, yalnızca
 > **taşıma katmanı** genişler.
@@ -32,9 +34,9 @@ aynı anda miksleme, PC → telefon ses (kulaklık modu).
 | WebRTC | **Elendi** | Çok ağır (ICE/DTLS/SRTP/SDP), LAN için gereksiz; Rust+Android entegrasyonu büyük |
 | Standart RTP/SRTP | **Elendi** | SRTP kütüphaneleri ağır; bizim ihtiyacımız 16 baytlık sade başlık |
 | **UDP ses + TCP kontrol, Opus, AES-GCM** | **Seçildi** | Kayıpta beklemez, kodek kayıp telafisi yapar, şifreleme maliyeti ihmal edilebilir |
-| Ham PCM (Wi-Fi'da) | Opsiyon | 768 kbit/s; havada 6× fazla yer kaplar, kayıp telafisi yok → Wi-Fi'da varsayılan değil |
+| Ham PCM (Wi-Fi'da) | **Seçenek** (varsayılan değil) | 768 kbit/s; havada 6× fazla yer kaplar, kodek tabanlı kayıp telafisi yok |
 | Opus | **Varsayılan (Wi-Fi)** | 10 ms çerçeve, 96 kbit/s'te konuşma için şeffaf; yerleşik PLC + FEC |
-| Eşleştirme: QR | Yedek | Kamera izni + CameraX gerekir |
+| Eşleştirme: QR | **İlk sürümde var** | USB'siz eşleştirme için; kamera izni yalnızca QR ekranı açılınca istenir |
 | **Eşleştirme: USB üzerinden** | **Birincil** | Kullanıcı zaten USB kullanıyor; fiziksel erişim = güven; sıfır arayüz |
 | PIN ile eşleştirme | **Elendi** | Kısa PIN, PAKE olmadan çevrimdışı kaba kuvvete açık |
 
@@ -147,7 +149,7 @@ Offset  Boyut  Alan            Not
 
 1. **USB ile (birincil, sıfır arayüz):** Telefon USB'den bağlıyken eşleşme yoksa otomatik
    `pair_request`. PC 32 baytlık rastgele `K` üretir, ikisi de saklar. Kullanıcı hiçbir şey yapmaz.
-2. **QR ile (yedek):** PC penceresinde "Telefon eşle" → QR: `usbmic://pair?pc=<id>&h=<ip1,ip2>&p=5000&k=<K b64url>&exp=<unix>`.
+2. **QR ile (ilk sürümde var):** PC penceresinde "Telefon eşle" → QR: `usbmic://pair?pc=<id>&h=<ip1,ip2>&p=5000&k=<K b64url>&exp=<unix>`.
    QR 2 dk geçerli, tek kullanımlık. Telefon CameraX + zxing-core ile okur (Play Services gerekmez).
 - Saklama: PC'de `settings.json` içinde **Windows DPAPI** ile şifreli; telefonda Android
   Keystore'daki bir AES anahtarıyla şifrelenmiş `SharedPreferences`.
@@ -229,6 +231,25 @@ PC her 1 s'de `report` gönderir; telefon kodlayıcıyı ayarlar:
 | > %8 | 48 kbit/s | 30 | açık + UI uyarısı ("Ağ zayıf, 5 GHz önerilir") |
 
 Histerezis: yukarı geçiş hemen, aşağı geçiş 10 s stabil kaldıktan sonra.
+Tablonun hangi satırdan başlayacağı ve redundancy'nin zorunlu olup olmadığı seçili
+gecikme ön ayarına bağlıdır (§6.5).
+
+### 6.5 Gecikme ön ayarları (kullanıcı seçer)
+
+PC penceresinde ve telefonda seçilebilir; PC'de saklanır, oturum başında `config` ile
+telefona da iletilir. Hem USB hem Wi-Fi için geçerlidir (USB'de alt sınırlar daha düşüktür).
+
+| Ön ayar | Jitter alt sınırı (Wi-Fi / USB) | Üst sınır | Eksik paket bekleme | Opus / FEC | Redundancy | Kime |
+|---|---|---|---|---|---|---|
+| **Düşük gecikme** | 20 ms / 10 ms | 80 ms | ≤ 5 ms | 96 kbit/s, FEC hafif | kapalı | 5 GHz, temiz ağ, oyun/yayın |
+| **Dengeli** (varsayılan) | 40 ms / 20 ms | 150 ms | ≤ jitter p95 | §6.3 adaptif | adaptif | Çoğu durum |
+| **Kararlı** | 80 ms / 30 ms | 300 ms | ≤ 2 × jitter p95 | 64–96 kbit/s, FEC %20+ | her zaman açık | 2.4 GHz, kalabalık ağ, uzak oda |
+| **Özel** | kullanıcı (kaydırıcı) | kullanıcı | ≤ jitter p95 | kullanıcı (bitrate, FEC, redundancy) | kullanıcı | İnce ayar |
+
+- Ön ayar değişimi anında uygulanır (oturum yenilenmez); hedef yükselirse tampon
+  kısa bir süre dolarak, düşerse tek bir atlamayla yeni seviyeye geçer.
+- Bugünkü "Jitter buffer target" kaydırıcısı **Özel** ön ayarına taşınır.
+- UI her ön ayarın yanında **ölçülen** uçtan uca gecikmeyi gösterir (§6.4), seçim tahmine değil veriye dayanır.
 
 ### 6.4 Gecikme ölçümü
 
@@ -248,6 +269,10 @@ gösterilir (bugünkü "Latency & diagnostics" bölümü).
   Windows MSVC derlemesi doğrulanacak**, gerekirse `cmake` ile libopus vendor edilir).
 - USB'de varsayılan `pcm16` (bant sorunu yok, sıfır kalite kaybı); ayarlardan Opus seçilebilir.
 - "Ham" kaynak modu + Wi-Fi: Opus 128 kbit/s'e çıkar (gürültü/oda sesi korunur).
+- **Ham PCM Wi-Fi'da seçenek olarak kalır** (Ayarlar → Kodek: Otomatik / Opus / PCM):
+  - Kayıp telafisi: önceki 10 ms'yi sönümleyerek tekrar (Opus PLC kadar iyi değil).
+  - Redundancy açılabilir (~1.5 Mbit/s); "Kararlı" ön ayarında otomatik açık.
+  - Kayıp %1'i aşarsa UI uyarısı: "Ağ kayıplı — Opus önerilir" (otomatik geçiş yapılmaz, seçim kullanıcıda).
 
 ---
 
@@ -336,6 +361,7 @@ Her faz kendi başına çalışır durumda biter, test edilir ve push'lanır.
 
 ### Faz 1 — Protokol v2 + UDP + ham PCM (1.5 gün)
 - `proto.rs`, `udp.rs`, `playout.rs` (PLC = önceki çerçeveyi sönümleyerek tekrar), `control.rs` (henüz kriptosuz, sabit oturum).
+- Gecikme ön ayarları (§6.5) ve Kodek seçimi (PCM yolu) bu fazda eklenir; Opus seçenekleri Faz 3'te dolar.
 - Android: `Protocol2`, `UdpTransport`, `ControlClient`, manuel IP alanı (geçici).
 - Yerel ağ izni ve Windows güvenlik duvarı davranışını **doğrula**.
 - **Kabul:** Manuel IP ile Wi-Fi'da ses geliyor; simülatörde %1 kayıpta kesinti yok, takılma yok; USB v1 bozulmadı.
@@ -383,8 +409,8 @@ Her faz kendi başına çalışır durumda biter, test edilir ve push'lanır.
 
 ---
 
-## 13. Açık sorular (Faz 1 öncesi netleşecek)
+## 13. Kararlar (onaylandı)
 
-1. Varsayılan Wi-Fi jitter alt sınırı 40 ms mi, yoksa "Düşük gecikme / Dengeli / Kararlı" ön ayarları mı?
-2. QR eşleştirme ilk sürümde gerekli mi, yoksa USB eşleştirme yeterli mi? (CameraX + kamera izni ekler.)
-3. Ham PCM'i Wi-Fi'da seçilebilir bırakalım mı? (5 GHz'de çalışır ama kayıp telafisi yok.)
+1. **Gecikme:** Seçilebilir ön ayarlar — Düşük gecikme / Dengeli (varsayılan) / Kararlı / Özel (§6.5).
+2. **QR eşleştirme:** İlk sürümde var (Faz 4); USB ile otomatik eşleştirme de var.
+3. **Ham PCM:** Wi-Fi'da seçenek olarak kalır; varsayılan kodek Wi-Fi'da Opus, USB'de PCM (§7).
