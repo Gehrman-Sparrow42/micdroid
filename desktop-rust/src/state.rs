@@ -82,6 +82,11 @@ pub struct Shared {
     pub limiter_reduction_db: AtomicF32,
     pub gate_open: AtomicBool,
     pub fill_ms: AtomicF32,
+    /// Largest gap between TCP reads over the last 5-10 s (ms). Used to grow
+    /// the jitter buffer when the phone delivers audio in bursts.
+    pub arrival_gap_ms: AtomicF32,
+    /// Jitter target actually in use (user target or larger).
+    pub effective_target_ms: AtomicF32,
     pub ratio_ppm: AtomicF32,
     pub underruns: AtomicU64,
     /// Samples dropped because the ring buffer was full.
@@ -118,6 +123,8 @@ impl Shared {
             limiter_reduction_db: AtomicF32::new(0.0),
             gate_open: AtomicBool::new(false),
             fill_ms: AtomicF32::new(0.0),
+            arrival_gap_ms: AtomicF32::new(0.0),
+            effective_target_ms: AtomicF32::new(0.0),
             ratio_ppm: AtomicF32::new(0.0),
             underruns: AtomicU64::new(0),
             overflow_drops: AtomicU64::new(0),

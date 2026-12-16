@@ -13,7 +13,7 @@ use cpal::{FromSample, SampleFormat, SizedSample};
 use ringbuf::traits::{Consumer, Observer};
 use ringbuf::HeapCons;
 
-use crate::resample::DriftResampler;
+use crate::resample::{effective_target_ms, DriftResampler};
 use crate::state::{OutputStatus, Shared};
 
 pub const PREFERRED_DEVICE: &str = "CABLE Input";
@@ -279,7 +279,9 @@ fn render(shared: &Shared, e: &mut Engine, out_rate: u32, frames: usize) {
         e.resampler = Some(r);
     }
     let r = e.resampler.as_mut().unwrap();
-    let target = (shared.target_ms.get() as f64 * in_rate as f64 / 1000.0) as usize;
+    let target_ms = effective_target_ms(shared.target_ms.get(), shared.arrival_gap_ms.get());
+    shared.effective_target_ms.set(target_ms);
+    let target = (target_ms as f64 * in_rate as f64 / 1000.0) as usize;
     r.process(&mut e.cons, &mut e.scratch[..frames], target);
 
     shared

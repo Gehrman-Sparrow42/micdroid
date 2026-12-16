@@ -28,6 +28,17 @@ impl Source for ringbuf::HeapCons<f32> {
     }
 }
 
+/// Jitter target to use: the user's setting, raised automatically when audio
+/// arrives in bursts (e.g. a phone OS batching capture while the screen is
+/// off) so bursts are absorbed instead of causing underrun/skip cycles.
+pub fn effective_target_ms(user_ms: f32, arrival_gap_ms: f32) -> f32 {
+    // Normal 10 ms packets with scheduler noise stay well under 40 ms.
+    if arrival_gap_ms <= 40.0 {
+        return user_ms;
+    }
+    user_ms.max((arrival_gap_ms * 1.25 + 10.0).min(400.0))
+}
+
 const MAX_ADJUST: f64 = 0.005; // ±0.5 %
 const KP: f64 = 0.003; // ratio change per unit of relative fill error
 const SMOOTH_SECS: f64 = 1.0; // EMA time constant for fill level
@@ -201,6 +212,33 @@ mod tests {
         r.process(&mut q, &mut out, 200);
         assert!(r.is_playing());
         assert!((out[9] - 0.5 * 10.0 / FADE_SAMPLES).abs() < 1e-3); // fading in
+    }
+
+    #[test]
+    fn target_grows_only_for_bursty_input() {
+        assert_eq!(effective_target_ms(30.0, 12.0), 30.0);
+        assert_eq!(effective_target_ms(30.0, 40.0), 30.0);
+        assert_eq!(effective_target_ms(30.0, 200.0), 260.0);
+        assert_eq!(effective_target_ms(300.0, 200.0), 300.0);
+        assert_eq!(effective_target_ms(30.0, 2000.0), 400.0);
+    }
+
+    /// Phone delivers 200 ms bursts: with the adaptive target there must be
+    /// no underruns or skips once settled.
+    #[test]
+    fn bursty_input_is_absorbed_with_adaptive_target() {
+        let mut r = DriftResampler::new(48000, 48000);
+        let mut q = Q(VecDeque::new());
+        let target = (effective_target_ms(30.0, 200.0) / 1000.0 * 48000.0) as usize;
+        let mut out = vec![0.0; 480];
+        for block in 0..3000 {
+            if block % 20 == 0 {
+                q.0.extend(std::iter::repeat_n(0.1, 9600)); // 200 ms burst
+            }
+            r.process(&mut q, &mut out, target);
+        }
+        assert_eq!(r.underruns, 0, "underruns");
+        assert_eq!(r.overfill_skips, 0, "skips");
     }
 
     #[test]

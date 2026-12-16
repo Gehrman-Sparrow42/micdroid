@@ -1,11 +1,7 @@
 package com.local.usbmic
 
-import android.annotation.SuppressLint
 import android.content.Context
-import android.media.AudioFormat
-import android.media.AudioManager
-import android.media.AudioRecord
-import android.media.MediaRecorder
+import android.os.PowerManager
 import android.os.Process
 import android.os.SystemClock
 import android.util.Log
@@ -44,13 +40,16 @@ class AudioStreamer(private val context: Context) {
         val frames = SAMPLE_RATE / 100 // 10 ms
         val pcm = ShortArray(frames)
         val bytes = ByteArray(frames * 2)
-        var record: AudioRecord? = null
-        var recordSource: SourceMode? = null
+        var capture: Capture? = null
+        var captureSource: SourceMode? = null
         var out: OutputStream? = null
         var nextConnectAt = 0L
         var levelPeak = 0f
         var lastLevelAt = 0L
         var sent = 0L
+        var stats: StreamStats? = null
+        var lastPosAt = 0L
+        val power = context.getSystemService(Context.POWER_SERVICE) as PowerManager
 
         fun disconnect(link: Link) {
             runCatching { socket?.close() }
@@ -63,12 +62,15 @@ class AudioStreamer(private val context: Context) {
         try {
             while (running) {
                 val wantSource = UsbMicState.source.value
-                if (record == null || recordSource != wantSource) {
-                    record?.release()
-                    record = null
+                if (capture == null || captureSource != wantSource) {
+                    capture?.close()
+                    capture = null
                     try {
-                        record = openRecorder(wantSource, frames)
-                        recordSource = wantSource
+                        val c = Capture.open(context, wantSource, SAMPLE_RATE, frames)
+                        capture = c
+                        captureSource = wantSource
+                        stats = StreamStats(c.bufferFrames)
+                        Log.i(TAG, "recording: ${c.description}")
                         UsbMicState.errorMessage.value = null
                         if (UsbMicState.link.value == Link.MIC_ERROR) {
                             UsbMicState.link.value = Link.CONNECTING
@@ -81,7 +83,7 @@ class AudioStreamer(private val context: Context) {
                         continue
                     }
                 }
-                val rec = record
+                val cap = capture
 
                 if (socket == null && SystemClock.elapsedRealtime() >= nextConnectAt) {
                     UsbMicState.link.value = Link.CONNECTING
@@ -91,8 +93,7 @@ class AudioStreamer(private val context: Context) {
                         out = s.getOutputStream()
                         // Drop audio that piled up while we were connecting so
                         // it does not become extra latency on the PC side.
-                        rec.stop()
-                        rec.startRecording()
+                        cap.discardBuffered()
                         UsbMicState.link.value = Link.STREAMING
                         Log.i(TAG, "connected to PC")
                     } catch (e: IOException) {
@@ -100,18 +101,32 @@ class AudioStreamer(private val context: Context) {
                     }
                 }
 
-                val n = rec.read(pcm, 0, frames)
+                val n = cap.read(pcm, frames)
                 if (n <= 0) {
-                    Log.w(TAG, "AudioRecord.read returned $n, reopening")
-                    rec.release()
-                    record = null
+                    Log.w(TAG, "capture read returned $n, reopening")
+                    cap.close()
+                    capture = null
                     SystemClock.sleep(100)
                     continue
                 }
 
+                val now = SystemClock.elapsedRealtime()
+                stats?.let { st ->
+                    st.onRead(now, n)
+                    if (now - lastPosAt >= 100) {
+                        val pos = cap.devicePosition()
+                        if (pos >= 0) st.onHalPosition(pos)
+                        lastPosAt = now
+                    }
+                    st.maybeReport(now)?.let { r ->
+                        val screen = if (power.isInteractive) "on" else "OFF"
+                        val xr = (cap as? AAudioCapture)?.let { ", xruns=${it.xRuns()}" } ?: ""
+                        Log.i(TAG, "stats screen=$screen $r$xr")
+                    }
+                }
+
                 // Level meter (published ~20x per second).
                 levelPeak = maxOf(levelPeak, Protocol.peak(pcm, n))
-                val now = SystemClock.elapsedRealtime()
                 if (now - lastLevelAt >= 50) {
                     UsbMicState.level.value = levelPeak
                     UsbMicState.bytesSent.value = sent
@@ -123,7 +138,9 @@ class AudioStreamer(private val context: Context) {
                 if (UsbMicState.muted.value) pcm.fill(0, 0, n)
                 Protocol.pcmToLe(pcm, n, bytes)
                 try {
+                    val t0 = SystemClock.elapsedRealtime()
                     o.write(bytes, 0, n * 2)
+                    stats?.onWrite(SystemClock.elapsedRealtime() - t0)
                     sent += n * 2
                 } catch (e: IOException) {
                     Log.i(TAG, "PC connection lost: ${e.message}")
@@ -133,7 +150,7 @@ class AudioStreamer(private val context: Context) {
         } finally {
             runCatching { socket?.close() }
             socket = null
-            record?.let { runCatching { it.stop() }; it.release() }
+            capture?.close()
             UsbMicState.level.value = 0f
             UsbMicState.link.value = Link.STOPPED
         }
@@ -163,39 +180,6 @@ class AudioStreamer(private val context: Context) {
             runCatching { s.close() }
             throw e
         }
-    }
-
-    @SuppressLint("MissingPermission") // checked by MainActivity before starting the service
-    private fun openRecorder(mode: SourceMode, frames: Int): AudioRecord {
-        val source = if (mode == SourceMode.RAW && !supportsUnprocessed()) {
-            MediaRecorder.AudioSource.VOICE_RECOGNITION
-        } else {
-            mode.audioSource
-        }
-        val minBuf = AudioRecord.getMinBufferSize(
-            SAMPLE_RATE, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT,
-        )
-        require(minBuf > 0) { "48 kHz mono capture not supported ($minBuf)" }
-        val bufBytes = maxOf(minBuf, frames * 2 * 4) // >= 40 ms
-        val rec = AudioRecord(
-            source, SAMPLE_RATE, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT, bufBytes,
-        )
-        if (rec.state != AudioRecord.STATE_INITIALIZED) {
-            rec.release()
-            throw IllegalStateException("AudioRecord init failed (source $source)")
-        }
-        rec.startRecording()
-        if (rec.recordingState != AudioRecord.RECORDSTATE_RECORDING) {
-            rec.release()
-            throw IllegalStateException("microphone is busy (another app may be using it)")
-        }
-        Log.i(TAG, "recording: source=$source buf=$bufBytes min=$minBuf")
-        return rec
-    }
-
-    private fun supportsUnprocessed(): Boolean {
-        val am = context.getSystemService(Context.AUDIO_SERVICE) as AudioManager
-        return am.getProperty(AudioManager.PROPERTY_SUPPORT_AUDIO_SOURCE_UNPROCESSED) == "true"
     }
 
     companion object {

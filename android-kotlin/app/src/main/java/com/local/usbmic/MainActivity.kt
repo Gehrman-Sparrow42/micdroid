@@ -70,8 +70,41 @@ class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         UsbMicState.load(this)
+        handleIntent(intent)
         enableEdgeToEdge()
         setContent { UsbMicTheme { UsbMicScreen() } }
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        handleIntent(intent)
+    }
+
+    /**
+     * Optional extras, handy from a PC shortcut or adb:
+     *   adb shell am start -n com.local.usbmic/.MainActivity --es source VOICE --ez start true
+     * `source` = VOICE | MIC | RAW, `start` = true to start streaming (only
+     * if the microphone permission was already granted).
+     */
+    private fun handleIntent(intent: Intent?) {
+        intent ?: return
+        intent.getStringExtra(EXTRA_SOURCE)?.let { name ->
+            SourceMode.entries.firstOrNull { it.name.equals(name, ignoreCase = true) }?.let {
+                UsbMicState.source.value = it
+                UsbMicState.save(this)
+            }
+        }
+        if (intent.getBooleanExtra(EXTRA_START, false) &&
+            ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) ==
+            PackageManager.PERMISSION_GRANTED
+        ) {
+            MicForegroundService.start(this)
+        }
+    }
+
+    companion object {
+        const val EXTRA_SOURCE = "source"
+        const val EXTRA_START = "start"
     }
 }
 

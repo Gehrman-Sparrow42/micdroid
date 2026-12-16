@@ -5,7 +5,7 @@ use std::io::{ErrorKind, Read, Write};
 use std::net::{Shutdown, TcpListener, TcpStream};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{bail, Context, Result};
 use ringbuf::traits::{Observer, Producer};
@@ -179,6 +179,13 @@ fn receive_loop(
     // Optional processors: allocated only while switched on.
     let mut gate: Option<Gate> = None;
     let mut limiter: Option<Limiter> = None;
+    // Arrival-timing diagnostics (debug log every 5 s).
+    let mut win_start = Instant::now();
+    let mut last_rx: Option<Instant> = None;
+    let mut max_gap = Duration::ZERO;
+    let mut prev_window_gap = Duration::ZERO;
+    let mut win_bytes = 0usize;
+    shared.arrival_gap_ms.set(0.0);
 
     loop {
         let n = match stream.read(&mut buf[pending..]) {
@@ -193,6 +200,27 @@ fn receive_loop(
         shared
             .bytes_received
             .fetch_add(n as u64, Ordering::Relaxed);
+        let now = Instant::now();
+        if let Some(prev) = last_rx {
+            max_gap = max_gap.max(now - prev);
+        }
+        last_rx = Some(now);
+        win_bytes += n;
+        shared
+            .arrival_gap_ms
+            .set(max_gap.max(prev_window_gap).as_secs_f32() * 1000.0);
+        if now - win_start >= Duration::from_secs(5) {
+            let secs = (now - win_start).as_secs_f64();
+            log::debug!(
+                "rx: {:.0} frames/s, max gap {} ms",
+                win_bytes as f64 / frame_bytes as f64 / secs,
+                max_gap.as_millis()
+            );
+            win_start = now;
+            win_bytes = 0;
+            prev_window_gap = max_gap;
+            max_gap = Duration::ZERO;
+        }
         let avail = pending + n;
         let whole = avail / frame_bytes * frame_bytes;
 

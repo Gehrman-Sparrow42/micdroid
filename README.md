@@ -13,6 +13,11 @@ Phone mic --AudioRecord--> TCP 127.0.0.1:5000 --adb reverse (USB)--> PC app --cp
 * About 30 ms jitter buffer (adjustable), with adaptive drift correction instead of
   dropping samples, so there are no periodic clicks.
 * The phone keeps streaming with the screen off (microphone foreground service and wake lock).
+  On MediaTek/HyperOS phones, the normal capture path delivers audio in ~200 ms
+  batches while the screen is off, which sounds choppy. **Mic** and **Raw**
+  therefore capture through AAudio low-latency (fast/MMAP path), and **Voice**
+  uses the VoIP path. Both stay smooth with the screen off. The PC also raises
+  its jitter buffer automatically if audio ever arrives in bursts.
 * Unplugging or replugging the cable and restarting either app reconnects
   automatically. The PC app re-creates the `adb reverse` tunnel by itself.
 * The PC app lives in the notification area (tray) and starts with Windows. The
@@ -76,8 +81,16 @@ cd desktop-rust && cargo test && cargo clippy --all-targets
 # end-to-end without a phone (desktop app running)
 python tools/sine_sender.py --freq 1000 --seconds 10 --drift-ppm 300
 
-# android (JDK 17+, compileSdk 37.1)
+# android (JDK 17+, compileSdk 37.1, NDK 28 + CMake 3.22 for the AAudio wrapper)
 cd android-kotlin && gradlew testDebugUnitTest lintDebug assembleDebug
+
+# start streaming from the PC (permission must already be granted)
+adb shell am start -n com.local.usbmic/.MainActivity --es source RAW --ez start true
+
+# screen-off check: per-5 s capture timing from the phone
+adb shell cmd power sleep
+adb logcat -s UsbMic:*        # look for "stats screen=OFF ... maxReadGap"
+python tools/analyze_wav.py recording.wav   # per-second dropout/click report (numpy)
 ```
 
 Debug builds of the desktop app keep a console window. Set

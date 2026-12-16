@@ -263,6 +263,17 @@ impl eframe::App for App {
                         ui.label("Buffer fill");
                         ui.label(format!("{:.1} ms", sh.fill_ms.get()));
                         ui.end_row();
+                        ui.label("Target in use");
+                        let eff = sh.effective_target_ms.get();
+                        if eff > s.target_ms + 0.5 {
+                            ui.colored_label(AMBER, format!("{eff:.0} ms (raised: phone sends audio in bursts)"));
+                        } else {
+                            ui.label(format!("{eff:.0} ms"));
+                        }
+                        ui.end_row();
+                        ui.label("Max packet gap");
+                        ui.label(format!("{:.0} ms", sh.arrival_gap_ms.get()));
+                        ui.end_row();
                         ui.label("Drift correction");
                         ui.label(format!("{:+.0} ppm", sh.ratio_ppm.get()));
                         ui.end_row();
