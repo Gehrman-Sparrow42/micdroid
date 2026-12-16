@@ -1,0 +1,158 @@
+package com.local.usbmic
+
+import android.app.Notification
+import android.app.NotificationChannel
+import android.app.NotificationManager
+import android.app.PendingIntent
+import android.app.Service
+import android.content.Context
+import android.content.Intent
+import android.content.pm.ServiceInfo
+import android.os.Build
+import android.os.IBinder
+import android.os.PowerManager
+import androidx.core.app.NotificationCompat
+import androidx.core.app.ServiceCompat
+import androidx.core.content.ContextCompat
+import kotlinx.coroutines.MainScope
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.launch
+
+/**
+ * Keeps the microphone alive with the screen off: microphone-type foreground
+ * service + persistent notification + partial wake lock.
+ */
+class MicForegroundService : Service() {
+    private var streamer: AudioStreamer? = null
+    private var wakeLock: PowerManager.WakeLock? = null
+    private val scope = MainScope()
+
+    override fun onBind(intent: Intent?): IBinder? = null
+
+    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        when (intent?.action) {
+            ACTION_STOP -> {
+                stopEverything()
+                return START_NOT_STICKY
+            }
+            ACTION_TOGGLE_MUTE -> {
+                UsbMicState.muted.value = !UsbMicState.muted.value
+                UsbMicState.save(this)
+                if (streamer == null) stopSelf()
+                return START_NOT_STICKY
+            }
+        }
+        if (streamer != null) return START_NOT_STICKY
+
+        createChannel()
+        val fgsType = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE
+        } else {
+            0
+        }
+        ServiceCompat.startForeground(
+            this, NOTIFICATION_ID, buildNotification(UsbMicState.link.value, UsbMicState.muted.value), fgsType,
+        )
+        // Held for the whole session; the timeout is only a safety net in case
+        // the service is somehow leaked.
+        wakeLock = (getSystemService(Context.POWER_SERVICE) as PowerManager)
+            .newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "UsbMic::stream")
+            .apply { setReferenceCounted(false); acquire(WAKELOCK_TIMEOUT_MS) }
+        streamer = AudioStreamer(applicationContext).also { it.start() }
+
+        scope.launch {
+            combine(UsbMicState.link, UsbMicState.muted) { l, m -> l to m }
+                .distinctUntilChanged()
+                .collect { (link, muted) ->
+                    if (link == Link.STOPPED) return@collect
+                    getSystemService(NotificationManager::class.java)
+                        .notify(NOTIFICATION_ID, buildNotification(link, muted))
+                }
+        }
+        // Mic foreground services cannot be restarted from the background on
+        // Android 14+, so do not ask the system to recreate us.
+        return START_NOT_STICKY
+    }
+
+    private fun stopEverything() {
+        streamer?.stop()
+        streamer = null
+        wakeLock?.let { if (it.isHeld) it.release() }
+        wakeLock = null
+        ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE)
+        stopSelf()
+    }
+
+    override fun onDestroy() {
+        scope.cancel()
+        streamer?.stop()
+        streamer = null
+        wakeLock?.let { if (it.isHeld) it.release() }
+        super.onDestroy()
+    }
+
+    private fun createChannel() {
+        val nm = getSystemService(NotificationManager::class.java)
+        nm.createNotificationChannel(
+            NotificationChannel(CHANNEL_ID, getString(R.string.channel_name), NotificationManager.IMPORTANCE_LOW)
+                .apply { setShowBadge(false) },
+        )
+    }
+
+    private fun buildNotification(link: Link, muted: Boolean): Notification {
+        val open = PendingIntent.getActivity(
+            this, 0, Intent(this, MainActivity::class.java),
+            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
+        )
+        val stop = PendingIntent.getService(
+            this, 1, Intent(this, MicForegroundService::class.java).setAction(ACTION_STOP),
+            PendingIntent.FLAG_IMMUTABLE,
+        )
+        val mute = PendingIntent.getService(
+            this, 2, Intent(this, MicForegroundService::class.java).setAction(ACTION_TOGGLE_MUTE),
+            PendingIntent.FLAG_IMMUTABLE,
+        )
+        val text = getString(linkLabel(link)) + if (muted) " · " + getString(R.string.muted) else ""
+        return NotificationCompat.Builder(this, CHANNEL_ID)
+            .setSmallIcon(R.drawable.ic_stat_mic)
+            .setContentTitle(getString(R.string.app_name))
+            .setContentText(text)
+            .setContentIntent(open)
+            .setOngoing(true)
+            .setOnlyAlertOnce(true)
+            .setSilent(true)
+            .setForegroundServiceBehavior(NotificationCompat.FOREGROUND_SERVICE_IMMEDIATE)
+            .addAction(0, getString(if (muted) R.string.unmute else R.string.mute), mute)
+            .addAction(0, getString(R.string.stop), stop)
+            .build()
+    }
+
+    companion object {
+        private const val CHANNEL_ID = "usbmic"
+        private const val NOTIFICATION_ID = 1
+        private const val WAKELOCK_TIMEOUT_MS = 12 * 60 * 60 * 1000L
+        const val ACTION_START = "com.local.usbmic.START"
+        const val ACTION_STOP = "com.local.usbmic.STOP"
+        const val ACTION_TOGGLE_MUTE = "com.local.usbmic.TOGGLE_MUTE"
+
+        fun start(context: Context) {
+            ContextCompat.startForegroundService(
+                context, Intent(context, MicForegroundService::class.java).setAction(ACTION_START),
+            )
+        }
+
+        fun stop(context: Context) {
+            context.startService(Intent(context, MicForegroundService::class.java).setAction(ACTION_STOP))
+        }
+
+        fun linkLabel(link: Link): Int = when (link) {
+            Link.STOPPED -> R.string.link_stopped
+            Link.CONNECTING -> R.string.link_connecting
+            Link.NO_PC -> R.string.link_no_pc
+            Link.STREAMING -> R.string.link_streaming
+            Link.MIC_ERROR -> R.string.link_mic_error
+        }
+    }
+}

@@ -1,0 +1,29 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name" translatable="false">USB Mic</string>
+    <string name="channel_name">Microphone streaming</string>
+    <string name="start">Start</string>
+    <string name="stop">Stop</string>
+    <string name="mute">Mute</string>
+    <string name="unmute">Unmute</string>
+    <string name="muted">muted</string>
+    <string name="link_stopped">Stopped</string>
+    <string name="link_connecting">Connecting to PC…</string>
+    <string name="link_no_pc">Waiting for PC</string>
+    <string name="link_streaming">Streaming to PC</string>
+    <string name="link_mic_error">Microphone error</string>
+    <string name="hint_stopped">Connect the USB cable and press Start.</string>
+    <string name="hint_no_pc">Open the USB Mic app on the PC and plug in the cable (USB debugging on). Retrying every second.</string>
+    <string name="hint_streaming">You can lock the screen; streaming continues.</string>
+    <string name="permission_denied">Microphone permission is required.</string>
+    <string name="source_title">Audio processing</string>
+    <string name="source_voice">Voice</string>
+    <string name="source_mic">Mic</string>
+    <string name="source_raw">Raw</string>
+    <string name="source_voice_hint">Noise suppression and echo cancellation (best for calls).</string>
+    <string name="source_mic_hint">Standard microphone tuning.</string>
+    <string name="source_raw_hint">Unprocessed audio, no gain control (for OBS / recording).</string>
+    <string name="battery_title">Battery optimization is on</string>
+    <string name="battery_body">On Xiaomi/HyperOS the system may stop the stream in the background. Allow the app to run without restrictions.</string>
+    <string name="battery_action">Disable optimization</string>
+</resources>

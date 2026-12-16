@@ -1,0 +1,289 @@
+package com.local.usbmic
+
+import android.Manifest
+import android.annotation.SuppressLint
+import android.content.Intent
+import android.content.pm.PackageManager
+import android.os.Build
+import android.os.Bundle
+import android.os.PowerManager
+import android.provider.Settings
+import androidx.activity.ComponentActivity
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.compose.setContent
+import androidx.activity.enableEdgeToEdge
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.isSystemInDarkTheme
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.Card
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.SegmentedButton
+import androidx.compose.material3.SegmentedButtonDefaults
+import androidx.compose.material3.SingleChoiceSegmentedButtonRow
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Switch
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.material3.darkColorScheme
+import androidx.compose.material3.dynamicDarkColorScheme
+import androidx.compose.material3.dynamicLightColorScheme
+import androidx.compose.material3.lightColorScheme
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.geometry.CornerRadius
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import androidx.core.content.ContextCompat
+import androidx.core.net.toUri
+import androidx.lifecycle.compose.LifecycleResumeEffect
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import kotlin.math.log10
+
+class MainActivity : ComponentActivity() {
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        UsbMicState.load(this)
+        enableEdgeToEdge()
+        setContent { UsbMicTheme { UsbMicScreen() } }
+    }
+}
+
+@Composable
+private fun UsbMicTheme(content: @Composable () -> Unit) {
+    val dark = isSystemInDarkTheme()
+    val ctx = LocalContext.current
+    val scheme = when {
+        Build.VERSION.SDK_INT >= Build.VERSION_CODES.S ->
+            if (dark) dynamicDarkColorScheme(ctx) else dynamicLightColorScheme(ctx)
+        dark -> darkColorScheme()
+        else -> lightColorScheme()
+    }
+    MaterialTheme(colorScheme = scheme, content = content)
+}
+
+private val GREEN = Color(0xFF3CC85A)
+private val AMBER = Color(0xFFE6B428)
+private val RED = Color(0xFFDC463C)
+
+@SuppressLint("BatteryLife")
+@Composable
+private fun UsbMicScreen() {
+    val ctx = LocalContext.current
+    val link by UsbMicState.link.collectAsStateWithLifecycle()
+    val level by UsbMicState.level.collectAsStateWithLifecycle()
+    val muted by UsbMicState.muted.collectAsStateWithLifecycle()
+    val source by UsbMicState.source.collectAsStateWithLifecycle()
+    val error by UsbMicState.errorMessage.collectAsStateWithLifecycle()
+    val running = link != Link.STOPPED
+
+    var permissionDenied by remember { mutableStateOf(false) }
+    var batteryOptimized by remember { mutableStateOf(false) }
+    LifecycleResumeEffect(Unit) {
+        val pm = ctx.getSystemService(PowerManager::class.java)
+        batteryOptimized = !pm.isIgnoringBatteryOptimizations(ctx.packageName)
+        onPauseOrDispose { }
+    }
+
+    val permLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.RequestMultiplePermissions(),
+    ) { result ->
+        if (result[Manifest.permission.RECORD_AUDIO] == true) {
+            permissionDenied = false
+            MicForegroundService.start(ctx)
+        } else {
+            permissionDenied = true
+        }
+    }
+
+    fun onStartStop() {
+        if (running) {
+            MicForegroundService.stop(ctx)
+            return
+        }
+        val needed = buildList {
+            add(Manifest.permission.RECORD_AUDIO)
+            if (Build.VERSION.SDK_INT >= 33) add(Manifest.permission.POST_NOTIFICATIONS)
+        }.filter { ContextCompat.checkSelfPermission(ctx, it) != PackageManager.PERMISSION_GRANTED }
+        if (needed.isEmpty()) MicForegroundService.start(ctx) else permLauncher.launch(needed.toTypedArray())
+    }
+
+    Surface(modifier = Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.background) {
+        Column(
+            modifier = Modifier
+                .fillMaxSize()
+                .padding(horizontal = 24.dp)
+                .verticalScroll(rememberScrollState())
+                .padding(top = 64.dp, bottom = 32.dp),
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.spacedBy(20.dp),
+        ) {
+            Text(stringResource(R.string.app_name), fontSize = 28.sp, fontWeight = FontWeight.SemiBold)
+
+            StatusCard(link, error)
+
+            Button(
+                onClick = ::onStartStop,
+                shape = CircleShape,
+                modifier = Modifier.size(168.dp),
+                colors = if (running) {
+                    ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.error)
+                } else {
+                    ButtonDefaults.buttonColors()
+                },
+            ) {
+                Text(
+                    stringResource(if (running) R.string.stop else R.string.start),
+                    fontSize = 24.sp, fontWeight = FontWeight.Bold,
+                )
+            }
+
+            if (permissionDenied) {
+                Text(stringResource(R.string.permission_denied), color = MaterialTheme.colorScheme.error)
+            }
+
+            LevelMeter(level = if (running) level else 0f, muted = muted)
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween,
+            ) {
+                Text(stringResource(R.string.mute), fontSize = 18.sp)
+                Switch(checked = muted, onCheckedChange = {
+                    UsbMicState.muted.value = it
+                    UsbMicState.save(ctx)
+                })
+            }
+
+            Column(modifier = Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text(stringResource(R.string.source_title), fontSize = 18.sp)
+                val modes = SourceMode.entries
+                SingleChoiceSegmentedButtonRow(modifier = Modifier.fillMaxWidth()) {
+                    modes.forEachIndexed { i, mode ->
+                        SegmentedButton(
+                            selected = source == mode,
+                            onClick = {
+                                UsbMicState.source.value = mode
+                                UsbMicState.save(ctx)
+                            },
+                            shape = SegmentedButtonDefaults.itemShape(i, modes.size),
+                        ) { Text(stringResource(sourceLabel(mode))) }
+                    }
+                }
+                Text(
+                    stringResource(sourceHint(source)),
+                    fontSize = 13.sp,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
+
+            if (batteryOptimized) {
+                Card(modifier = Modifier.fillMaxWidth()) {
+                    Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                        Text(stringResource(R.string.battery_title), fontWeight = FontWeight.SemiBold)
+                        Text(stringResource(R.string.battery_body), fontSize = 13.sp)
+                        TextButton(onClick = {
+                            ctx.startActivity(
+                                Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS)
+                                    .setData("package:${ctx.packageName}".toUri()),
+                            )
+                        }) { Text(stringResource(R.string.battery_action)) }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun StatusCard(link: Link, error: String?) {
+    val color = when (link) {
+        Link.STREAMING -> GREEN
+        Link.CONNECTING, Link.NO_PC -> AMBER
+        Link.MIC_ERROR -> RED
+        Link.STOPPED -> MaterialTheme.colorScheme.outline
+    }
+    Card(modifier = Modifier.fillMaxWidth()) {
+        Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Canvas(Modifier.size(12.dp)) { drawCircle(color) }
+                Spacer(Modifier.width(10.dp))
+                Text(
+                    stringResource(MicForegroundService.linkLabel(link)),
+                    fontSize = 18.sp, fontWeight = FontWeight.Medium,
+                )
+            }
+            val hint = when (link) {
+                Link.NO_PC, Link.CONNECTING -> stringResource(R.string.hint_no_pc)
+                Link.MIC_ERROR -> error ?: ""
+                Link.STREAMING -> stringResource(R.string.hint_streaming)
+                Link.STOPPED -> stringResource(R.string.hint_stopped)
+            }
+            if (hint.isNotEmpty()) {
+                Text(hint, fontSize = 13.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            }
+        }
+    }
+}
+
+@Composable
+private fun LevelMeter(level: Float, muted: Boolean) {
+    val track = MaterialTheme.colorScheme.surfaceVariant
+    // -60 dBFS .. 0 dBFS mapped to 0..1
+    val db = if (level <= 1e-5f) -100f else 20f * log10(level)
+    val frac = ((db + 60f) / 60f).coerceIn(0f, 1f)
+    val fill = when {
+        muted -> Color.Gray
+        level > 0.89f -> RED
+        level > 0.5f -> AMBER
+        else -> GREEN
+    }
+    Box(Modifier.fillMaxWidth().height(20.dp)) {
+        Canvas(Modifier.fillMaxSize()) {
+            val r = CornerRadius(6.dp.toPx())
+            drawRoundRect(track, cornerRadius = r)
+            if (frac > 0f) {
+                drawRoundRect(fill, topLeft = Offset.Zero, size = Size(size.width * frac, size.height), cornerRadius = r)
+            }
+        }
+    }
+}
+
+private fun sourceLabel(m: SourceMode) = when (m) {
+    SourceMode.VOICE -> R.string.source_voice
+    SourceMode.MIC -> R.string.source_mic
+    SourceMode.RAW -> R.string.source_raw
+}
+
+private fun sourceHint(m: SourceMode) = when (m) {
+    SourceMode.VOICE -> R.string.source_voice_hint
+    SourceMode.MIC -> R.string.source_mic_hint
+    SourceMode.RAW -> R.string.source_raw_hint
+}
