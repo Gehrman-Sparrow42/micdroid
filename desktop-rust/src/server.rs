@@ -1,0 +1,255 @@
+//! TCP receiver: accepts the phone connection (via `adb reverse`), validates
+//! the hello, converts i16 PCM to f32 and pushes it into the ring buffer.
+
+use std::io::{ErrorKind, Read, Write};
+use std::net::{Shutdown, TcpListener, TcpStream};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use anyhow::{bail, Context, Result};
+use ringbuf::traits::{Observer, Producer};
+use ringbuf::HeapProd;
+
+use crate::state::{ClientInfo, Shared};
+
+pub const PORT: u16 = 5000;
+const HELLO_LEN: usize = 16;
+const READ_TIMEOUT: Duration = Duration::from_secs(3);
+
+pub type SharedProducer = Arc<Mutex<HeapProd<f32>>>;
+type ActiveConn = Mutex<Option<(u64, TcpStream)>>;
+
+static NEXT_CONN_ID: AtomicU64 = AtomicU64::new(1);
+
+#[derive(Debug, Clone, Copy)]
+pub struct Hello {
+    pub version: u16,
+    pub channels: u16,
+    pub sample_rate: u32,
+    pub bits: u16,
+}
+
+pub fn parse_hello(b: &[u8; HELLO_LEN]) -> Result<Hello> {
+    if &b[0..4] != b"PMIC" {
+        bail!("bad magic {:?}", &b[0..4]);
+    }
+    let h = Hello {
+        version: u16::from_le_bytes([b[4], b[5]]),
+        channels: u16::from_le_bytes([b[6], b[7]]),
+        sample_rate: u32::from_le_bytes([b[8], b[9], b[10], b[11]]),
+        bits: u16::from_le_bytes([b[12], b[13]]),
+    };
+    if h.version != 1 {
+        bail!("unsupported protocol version {}", h.version);
+    }
+    if h.bits != 16 {
+        bail!("unsupported bit depth {}", h.bits);
+    }
+    if h.channels == 0 || h.channels > 2 {
+        bail!("unsupported channel count {}", h.channels);
+    }
+    if !(8_000..=192_000).contains(&h.sample_rate) {
+        bail!("unsupported sample rate {}", h.sample_rate);
+    }
+    Ok(h)
+}
+
+/// Spawn the listener thread. Returns immediately.
+pub fn spawn(shared: Arc<Shared>, producer: SharedProducer) {
+    std::thread::Builder::new()
+        .name("tcp-listener".into())
+        .spawn(move || {
+            let listener = loop {
+                match TcpListener::bind(("127.0.0.1", PORT)) {
+                    Ok(l) => break l,
+                    Err(e) => {
+                        let msg = format!("cannot listen on 127.0.0.1:{PORT}: {e}");
+                        log::error!("{msg}");
+                        *shared.server_error.lock().unwrap() = Some(msg);
+                        std::thread::sleep(Duration::from_secs(2));
+                    }
+                }
+            };
+            *shared.server_error.lock().unwrap() = None;
+            log::info!("listening on 127.0.0.1:{PORT}");
+
+            // Handle of the currently active connection so a newcomer can kick it.
+            let active: Arc<ActiveConn> = Arc::new(Mutex::new(None));
+
+            for conn in listener.incoming() {
+                let stream = match conn {
+                    Ok(s) => s,
+                    Err(e) => {
+                        log::warn!("accept failed: {e}");
+                        continue;
+                    }
+                };
+                let shared = shared.clone();
+                let producer = producer.clone();
+                let active = active.clone();
+                std::thread::Builder::new()
+                    .name("tcp-client".into())
+                    .spawn(move || {
+                        let peer = stream
+                            .peer_addr()
+                            .map(|a| a.to_string())
+                            .unwrap_or_else(|_| "?".into());
+                        if let Err(e) = handle_client(stream, &peer, &shared, &producer, &active) {
+                            log::info!("client {peer} ended: {e:#}");
+                        }
+                    })
+                    .expect("spawn client thread");
+            }
+        })
+        .expect("spawn listener thread");
+}
+
+fn handle_client(
+    mut stream: TcpStream,
+    peer: &str,
+    shared: &Shared,
+    producer: &SharedProducer,
+    active: &ActiveConn,
+) -> Result<()> {
+    stream.set_nodelay(true).ok();
+    stream.set_read_timeout(Some(READ_TIMEOUT))?;
+
+    let mut hello_buf = [0u8; HELLO_LEN];
+    stream
+        .read_exact(&mut hello_buf)
+        .context("reading hello")?;
+    let hello = match parse_hello(&hello_buf) {
+        Ok(h) => h,
+        Err(e) => {
+            let _ = stream.write_all(b"PMER");
+            return Err(e);
+        }
+    };
+
+    // Kick the previous client (its read() fails, it drops the producer lock).
+    let my_id = NEXT_CONN_ID.fetch_add(1, Ordering::Relaxed);
+    {
+        let mut a = active.lock().unwrap();
+        if let Some((_, old)) = a.take() {
+            let _ = old.shutdown(Shutdown::Both);
+        }
+        *a = stream.try_clone().ok().map(|s| (my_id, s));
+    }
+    let mut prod = producer.lock().unwrap();
+
+    stream.write_all(b"PMOK").context("sending ack")?;
+    log::info!(
+        "client {peer} connected: {} Hz, {} ch, {} bit",
+        hello.sample_rate, hello.channels, hello.bits
+    );
+
+    shared.input_rate.store(hello.sample_rate, Ordering::Relaxed);
+    shared.stream_generation.fetch_add(1, Ordering::Release);
+    *shared.client.lock().unwrap() = Some(ClientInfo {
+        sample_rate: hello.sample_rate,
+        channels: hello.channels,
+    });
+
+    let result = receive_loop(&mut stream, hello, shared, &mut prod);
+
+    *shared.client.lock().unwrap() = None;
+    shared.input_rate.store(0, Ordering::Relaxed);
+    {
+        let mut a = active.lock().unwrap();
+        if a.as_ref().is_some_and(|(id, _)| *id == my_id) {
+            *a = None;
+        }
+    }
+    result
+}
+
+fn receive_loop(
+    stream: &mut TcpStream,
+    hello: Hello,
+    shared: &Shared,
+    prod: &mut HeapProd<f32>,
+) -> Result<()> {
+    let ch = hello.channels as usize;
+    let frame_bytes = 2 * ch;
+    let mut buf = vec![0u8; 8192];
+    let mut pending = 0usize; // bytes of a partial frame kept at buf[0..pending]
+    let mut mono: Vec<f32> = Vec::with_capacity(4096);
+
+    loop {
+        let n = match stream.read(&mut buf[pending..]) {
+            Ok(0) => bail!("peer closed"),
+            Ok(n) => n,
+            Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+            Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {
+                bail!("no data for {READ_TIMEOUT:?}")
+            }
+            Err(e) => return Err(e.into()),
+        };
+        shared
+            .bytes_received
+            .fetch_add(n as u64, Ordering::Relaxed);
+        let avail = pending + n;
+        let whole = avail / frame_bytes * frame_bytes;
+
+        let gain = shared.gain.get();
+        let muted = shared.muted.load(Ordering::Relaxed);
+        let mut peak = 0f32;
+        mono.clear();
+        for frame in buf[..whole].chunks_exact(frame_bytes) {
+            let mut s = 0f32;
+            for c in 0..ch {
+                s += i16::from_le_bytes([frame[2 * c], frame[2 * c + 1]]) as f32;
+            }
+            let v = (s / ch as f32 / 32768.0 * gain).clamp(-1.0, 1.0);
+            peak = peak.max(v.abs());
+            mono.push(if muted { 0.0 } else { v });
+        }
+        shared.level_peak.fetch_max(peak);
+
+        let free = prod.vacant_len();
+        let take = mono.len().min(free);
+        prod.push_slice(&mono[..take]);
+        if take < mono.len() {
+            shared
+                .overflow_drops
+                .fetch_add((mono.len() - take) as u64, Ordering::Relaxed);
+        }
+
+        // Move the partial frame tail to the front.
+        buf.copy_within(whole..avail, 0);
+        pending = avail - whole;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn hello(v: u16, ch: u16, rate: u32, bits: u16) -> [u8; 16] {
+        let mut b = [0u8; 16];
+        b[0..4].copy_from_slice(b"PMIC");
+        b[4..6].copy_from_slice(&v.to_le_bytes());
+        b[6..8].copy_from_slice(&ch.to_le_bytes());
+        b[8..12].copy_from_slice(&rate.to_le_bytes());
+        b[12..14].copy_from_slice(&bits.to_le_bytes());
+        b
+    }
+
+    #[test]
+    fn parses_valid_hello() {
+        let h = parse_hello(&hello(1, 1, 48000, 16)).unwrap();
+        assert_eq!(h.sample_rate, 48000);
+        assert_eq!(h.channels, 1);
+    }
+
+    #[test]
+    fn rejects_bad_hello() {
+        assert!(parse_hello(&hello(2, 1, 48000, 16)).is_err());
+        assert!(parse_hello(&hello(1, 1, 48000, 24)).is_err());
+        assert!(parse_hello(&hello(1, 0, 48000, 16)).is_err());
+        let mut b = hello(1, 1, 48000, 16);
+        b[0] = b'X';
+        assert!(parse_hello(&b).is_err());
+    }
+}

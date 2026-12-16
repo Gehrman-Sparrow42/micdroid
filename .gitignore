@@ -1,0 +1,20 @@
+# Rust
+desktop-rust/target/
+
+# Android / Gradle
+android-kotlin/.gradle/
+android-kotlin/build/
+android-kotlin/app/build/
+android-kotlin/local.properties
+android-kotlin/.idea/
+android-kotlin/.kotlin/
+android-kotlin/captures/
+*.iml
+*.keystore
+*.jks
+keystore.properties
+
+# Bundles / misc
+dist/
+.DS_Store
+Thumbs.db
