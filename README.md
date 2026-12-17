@@ -31,7 +31,10 @@ no ads, no time limits, no account, and no network connection involved.
   service with a wake lock. Some phones (observed on MediaTek/HyperOS) batch
   normal microphone capture into ~200 ms chunks while the screen is off. USB Mic
   avoids this by using AAudio's low-latency path for the Mic and Raw modes and
-  the VoIP path for Voice mode.
+  the VoIP path for Voice mode. Android's scheduled app backup is disabled for
+  the app, because the backup kills the app's process and would end long
+  sessions. If the system kills the app for some other reason, opening it
+  resumes streaming.
 - **Three capture modes on the phone:**
   - *Voice*: the phone's noise suppression and echo cancellation, best for calls.
   - *Mic*: standard microphone tuning.

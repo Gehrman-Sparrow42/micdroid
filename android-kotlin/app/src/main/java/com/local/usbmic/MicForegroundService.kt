@@ -34,6 +34,7 @@ class MicForegroundService : Service() {
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         when (intent?.action) {
             ACTION_STOP -> {
+                UsbMicState.setWantStreaming(this, false)
                 stopEverything()
                 return START_NOT_STICKY
             }
@@ -61,6 +62,7 @@ class MicForegroundService : Service() {
             .newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "UsbMic::stream")
             .apply { setReferenceCounted(false); acquire(WAKELOCK_TIMEOUT_MS) }
         streamer = AudioStreamer(applicationContext).also { it.start() }
+        UsbMicState.setWantStreaming(this, true)
 
         scope.launch {
             combine(UsbMicState.link, UsbMicState.muted) { l, m -> l to m }

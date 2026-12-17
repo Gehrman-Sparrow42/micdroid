@@ -41,6 +41,13 @@ object UsbMicState {
     val errorMessage = MutableStateFlow<String?>(null)
     val bytesSent = MutableStateFlow(0L)
 
+    /**
+     * True between the user pressing Start and Stop. Persisted so that, if the
+     * system kills the process mid-session, opening the app resumes streaming.
+     */
+    var wantStreaming = false
+        private set
+
     private const val PREFS = "usbmic"
 
     fun load(context: Context) {
@@ -48,6 +55,12 @@ object UsbMicState {
         muted.value = p.getBoolean("muted", false)
         source.value = runCatching { SourceMode.valueOf(p.getString("source", null) ?: "") }
             .getOrDefault(SourceMode.VOICE)
+        wantStreaming = p.getBoolean("want_streaming", false)
+    }
+
+    fun setWantStreaming(context: Context, want: Boolean) {
+        wantStreaming = want
+        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit { putBoolean("want_streaming", want) }
     }
 
     fun save(context: Context) {

@@ -8,6 +8,7 @@ import android.os.Build
 import android.os.Bundle
 import android.os.PowerManager
 import android.provider.Settings
+import android.util.Log
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
@@ -70,9 +71,27 @@ class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         UsbMicState.load(this)
-        handleIntent(intent)
+        // Only for a fresh launch: when the system recreates the activity
+        // (e.g. after the process was killed) the original launch intent is
+        // replayed and must not act again.
+        if (savedInstanceState == null) handleIntent(intent)
         enableEdgeToEdge()
         setContent { UsbMicTheme { UsbMicScreen() } }
+    }
+
+    override fun onResume() {
+        super.onResume()
+        // The process was killed while streaming (system backup, low memory,
+        // vendor task killer): pick up where the user left off. A microphone
+        // foreground service may only start while the app is visible, which
+        // is why this happens here rather than in the background.
+        if (UsbMicState.wantStreaming && UsbMicState.link.value == Link.STOPPED &&
+            ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) ==
+            PackageManager.PERMISSION_GRANTED
+        ) {
+            Log.i("UsbMic", "resuming stream after the process was restarted")
+            MicForegroundService.start(this)
+        }
     }
 
     override fun onNewIntent(intent: Intent) {
