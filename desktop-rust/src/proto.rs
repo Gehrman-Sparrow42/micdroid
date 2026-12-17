@@ -50,6 +50,16 @@ pub enum Msg {
     Pong {
         /// Echo of `Ping::t_pc`.
         t_pc: u64,
+        /// Phone monotonic clock (us) when it replied. Optional: older
+        /// phones only echo `t_pc` (no clock offset, no latency estimate).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        t_ph: Option<u64>,
+        /// Capture anchor: sample index `cap_s` was read from the microphone
+        /// at phone time `cap_t` (us).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cap_s: Option<u32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cap_t: Option<u64>,
     },
     Bye,
 
@@ -77,6 +87,10 @@ pub enum Msg {
         jitter_ms: f32,
         target_ms: f32,
         rtt_ms: f32,
+        /// Estimated capture-to-output latency (ms), 0 while unknown.
+        latency_ms: f32,
+        /// Largest gap between packet arrivals in the last 10 s (ms).
+        gap_ms: f32,
     },
     Config {
         config: StreamConfig,

@@ -15,6 +15,7 @@ use ringbuf::traits::Observer;
 use ringbuf::HeapProd;
 
 use crate::latency::{self, Preset, Transport};
+use crate::measure::{ClockSync, Histogram, Window};
 use crate::pipeline::Pipeline;
 use crate::playout::Playout;
 use crate::proto::{self, Msg, StreamConfig, CODEC_PCM16, TYPE_AUDIO};
@@ -30,6 +31,101 @@ const MARGIN_SAMPLES: usize = 48;
 /// Reported jitter may fall by this much per second (target = 1.2 x jitter,
 /// so the target falls ~4 ms/s, within the 0.5 % drift correction).
 const JITTER_FALL_PER_TICK_MS: f32 = 3.0;
+/// How often the whole-session gap/latency summary is logged.
+const SUMMARY_EVERY: Duration = Duration::from_secs(60);
+/// Window for the live (UI) gap and latency values.
+const LIVE_WINDOW_SECS: f64 = 10.0;
+
+/// Packet gap and latency statistics of one Wi-Fi session: whole-session
+/// histograms for the log (the acceptance test reads p99 / max from there)
+/// and short windows for the UI.
+struct NetMeter {
+    clock: ClockSync,
+    gaps: Histogram,
+    delays: Histogram,
+    gap_live: Window,
+    delay_live: Window,
+    fill_live: Window,
+    last_arrival: Option<Instant>,
+    /// When the last ping was sent (to see whether long gaps follow it).
+    last_ping: Option<Instant>,
+}
+
+impl NetMeter {
+    fn new(rate: u32) -> Self {
+        Self {
+            clock: ClockSync::new(rate),
+            gaps: Histogram::new(),
+            delays: Histogram::new(),
+            gap_live: Window::new(LIVE_WINDOW_SECS),
+            delay_live: Window::new(LIVE_WINDOW_SECS),
+            fill_live: Window::new(LIVE_WINDOW_SECS),
+            last_arrival: None,
+            last_ping: None,
+        }
+    }
+
+    fn on_packet(&mut self, start: Instant, sample_index: u32, arrival: Instant, fill_ms: f32) {
+        let t = arrival.saturating_duration_since(start);
+        let t_s = t.as_secs_f64();
+        if let Some(prev) = self.last_arrival {
+            if arrival > prev {
+                let gap = arrival.duration_since(prev).as_secs_f32() * 1000.0;
+                self.gaps.add(gap);
+                self.gap_live.add(t_s, gap);
+                if gap > 40.0 {
+                    let since_ping = self.last_ping.map(|p| prev.saturating_duration_since(p).as_millis());
+                    log::debug!("wifi gap {gap:.0} ms, started {since_ping:?} ms after the last ping");
+                }
+            }
+        }
+        self.last_arrival = Some(self.last_arrival.map_or(arrival, |p| p.max(arrival)));
+        if let Some(cap) = self.clock.capture_time_us(sample_index) {
+            // From capture of the frame's first sample to its arrival here
+            // (includes the 10 ms frame, the phone's send path and the network).
+            let d = (t.as_micros() as i64 - cap) as f32 / 1000.0;
+            self.delays.add(d);
+            self.delay_live.add(t_s, d);
+        }
+        self.fill_live.add(t_s, fill_ms);
+    }
+
+    /// Estimated capture-to-output latency (ms): one-way delay, plus the
+    /// time spent in the ring buffer (its level right after a callback plus
+    /// half a period on average), plus one period in the output device.
+    /// Excludes the phone's microphone path and VB-Cable's own buffer.
+    fn latency_ms(&self, cb_period_ms: f32) -> Option<f32> {
+        let delay = self.delay_live.median()?;
+        let fill = self.fill_live.median().unwrap_or(0.0);
+        Some(delay + fill + cb_period_ms * 1.5)
+    }
+
+    fn log_summary(&self, elapsed: Duration, what: &str) {
+        if self.gaps.count() == 0 {
+            return;
+        }
+        let g = &self.gaps;
+        let d = &self.delays;
+        let delay = if d.count() > 0 {
+            format!(
+                "one-way delay median {:.0} / p95 {:.0} / p99 {:.0} / max {:.0} ms",
+                d.percentile_ms(0.5),
+                d.percentile_ms(0.95),
+                d.percentile_ms(0.99),
+                d.max_ms()
+            )
+        } else {
+            "one-way delay unknown (phone sends no clock)".into()
+        };
+        log::info!(
+            "wifi {what} after {:.0} s: packet gap p99 {:.0} ms, max {:.0} ms, {} gaps > 40 ms; {delay}",
+            elapsed.as_secs_f32(),
+            g.percentile_ms(0.99),
+            g.max_ms(),
+            g.count_above(40.0),
+        );
+    }
+}
 
 /// Time (`mono_us`) just before the next output callback, or None while
 /// the output is not running.
@@ -298,6 +394,8 @@ pub fn run_session(
     *shared.client.lock().unwrap() = None;
     shared.input_rate.store(0, Ordering::Relaxed);
     shared.transport.store(Transport::None as u8, Ordering::Relaxed);
+    shared.arrival_gap_ms.set(0.0);
+    shared.net_latency_ms.set(0.0);
     result
 }
 
@@ -323,6 +421,8 @@ fn session_loop(
     let mut emitted: u64 = 0;
     let mut prev = (playout.stats, 0u64); // stats at the previous tick, emitted frames
     let mut rtt_ms = 0f32;
+    let mut meter = NetMeter::new(rate);
+    let mut next_summary = start + SUMMARY_EVERY;
     // Concealment starts once the buffer has filled up to the target once.
     let mut primed = false;
     shared.net_jitter_ms.set(0.0);
@@ -352,24 +452,30 @@ fn session_loop(
                     proto::pcm16_to_f32(&b, &mut redundant);
                     redundant.clone()
                 });
+                meter.on_packet(start, sample_index, arrival, shared.fill_ms.get());
                 playout.insert(seq, sample_index, decoded.clone(), r, arrival);
             }
             Ok(Event::Control(msg)) => {
                 last_control = Instant::now();
                 match msg {
-                    Msg::Pong { t_pc } => {
+                    Msg::Pong { t_pc, t_ph, cap_s, cap_t } => {
                         let now_us = start.elapsed().as_micros() as u64;
                         rtt_ms = now_us.saturating_sub(t_pc) as f32 / 1000.0;
                         shared.rtt_ms.set(rtt_ms);
+                        meter.clock.on_pong(t_pc, now_us, t_ph, cap_s.zip(cap_t));
                     }
                     Msg::Bye => {
                         log::info!("phone said bye");
+                        meter.log_summary(start.elapsed(), "session");
                         return Ok(());
                     }
                     other => log::debug!("ignoring control message {other:?}"),
                 }
             }
-            Ok(Event::ControlClosed(e)) => bail!("control connection closed: {e}"),
+            Ok(Event::ControlClosed(e)) => {
+                meter.log_summary(start.elapsed(), "session");
+                bail!("control connection closed: {e}")
+            }
             Err(RecvTimeoutError::Timeout) => {}
             Err(RecvTimeoutError::Disconnected) => bail!("event queue closed"),
         }
@@ -403,8 +509,17 @@ fn session_loop(
                 next_tick = now + TICK;
             }
             if now.duration_since(last_control) > CONTROL_TIMEOUT {
+                meter.log_summary(start.elapsed(), "session");
                 bail!("no control messages for {CONTROL_TIMEOUT:?}");
             }
+            if now >= next_summary {
+                next_summary += SUMMARY_EVERY;
+                meter.log_summary(start.elapsed(), "so far");
+            }
+            let gap_ms = meter.gap_live.max();
+            let latency_ms = meter.latency_ms(shared.cb_period_us.get() / 1000.0).unwrap_or(0.0);
+            shared.arrival_gap_ms.set(gap_ms);
+            shared.net_latency_ms.set(latency_ms);
             let preset = Preset::from_u8(shared.preset.load(Ordering::Relaxed));
             let s = playout.stats;
             // Rise at once, fall slowly: the buffer can only shrink as fast
@@ -432,6 +547,7 @@ fn session_loop(
             }
             prev = (s, emitted);
 
+            meter.last_ping = Some(Instant::now());
             proto::write_msg(stream, &Msg::Ping { t_pc: start.elapsed().as_micros() as u64 })?;
             proto::write_msg(
                 stream,
@@ -443,6 +559,8 @@ fn session_loop(
                     jitter_ms: jitter,
                     target_ms,
                     rtt_ms,
+                    latency_ms,
+                    gap_ms,
                 },
             )?;
             let want = stream_config(shared);

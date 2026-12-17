@@ -310,6 +310,18 @@ impl eframe::App for App {
                             ui.label("Round trip");
                             ui.label(format!("{:.0} ms", sh.rtt_ms.get()));
                             ui.end_row();
+                            ui.label("Max packet gap (10 s)");
+                            ui.label(format!("{:.0} ms", sh.arrival_gap_ms.get()));
+                            ui.end_row();
+                            ui.label("Latency (estimate)");
+                            let l = sh.net_latency_ms.get();
+                            if l > 0.0 {
+                                ui.label(format!("{l:.0} ms"))
+                                    .on_hover_text("Microphone capture on the phone to the VB-Cable input; excludes the phone's mic path and VB-Cable's own buffer.");
+                            } else {
+                                ui.weak("unknown (update the phone app)");
+                            }
+                            ui.end_row();
                         } else {
                             ui.label("Max packet gap");
                             ui.label(format!("{:.0} ms", sh.arrival_gap_ms.get()));

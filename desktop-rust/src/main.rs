@@ -6,6 +6,7 @@ mod controller;
 mod dsp;
 mod icon_draw;
 mod latency;
+mod measure;
 mod net;
 mod pipeline;
 mod playout;

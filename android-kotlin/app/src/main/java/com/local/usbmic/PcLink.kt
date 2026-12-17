@@ -5,6 +5,7 @@ import android.net.ConnectivityManager
 import android.net.Network
 import android.net.NetworkCapabilities
 import android.os.Build
+import android.os.SystemClock
 import android.util.Log
 import org.json.JSONArray
 import org.json.JSONObject
@@ -111,6 +112,7 @@ class WifiLink private constructor(
     private var prevBytes = 0
     private var seq = 0
     private var sampleIndex = 0
+    private val clock = CaptureClock(frameSamples * 100)
 
     override val alive get() = failure == null
     override val description = "Wi-Fi ($pcName)"
@@ -126,7 +128,12 @@ class WifiLink private constructor(
             while (failure == null) {
                 val m = JSONObject(Protocol2.readFrame(input))
                 when (m.optString("t")) {
-                    "ping" -> writeControl(JSONObject().put("t", "pong").put("t_pc", m.getLong("t_pc")))
+                    "ping" -> {
+                        val pong = JSONObject().put("t", "pong").put("t_pc", m.getLong("t_pc"))
+                        clock.anchor()?.let { (s, t) -> pong.put("cap_s", s).put("cap_t", t) }
+                        pong.put("t_ph", CaptureClock.nowUs())
+                        writeControl(pong)
+                    }
                     "report" -> UsbMicState.netReport.value = NetReport(
                         lossPct = m.optDouble("loss_pct").toFloat(),
                         concealed = m.optLong("concealed"),
@@ -134,6 +141,8 @@ class WifiLink private constructor(
                         jitterMs = m.optDouble("jitter_ms").toFloat(),
                         targetMs = m.optDouble("target_ms").toFloat(),
                         rttMs = m.optDouble("rtt_ms").toFloat(),
+                        latencyMs = m.optDouble("latency_ms", 0.0).toFloat(),
+                        gapMs = m.optDouble("gap_ms", 0.0).toFloat(),
                     )
                     "config" -> {
                         redundancy = m.getJSONObject("config").optBoolean("redundancy")
@@ -169,6 +178,7 @@ class WifiLink private constructor(
         }
         seq++
         sampleIndex += n
+        clock.onSent(sampleIndex, CaptureClock.nowUs())
     }
 
     override fun close() {
@@ -241,5 +251,45 @@ class WifiLink private constructor(
 
         fun deviceName(): String =
             listOf(Build.MANUFACTURER, Build.MODEL).joinToString(" ").trim().ifEmpty { "Android" }
+    }
+}
+
+/**
+ * Maps sample indexes to the phone clock for the PC's latency estimate
+ * (protocol v2 `pong`: `cap_s`, `cap_t`).
+ *
+ * Every send gives a bound: the chunk was read at [nowUs], so its last
+ * sample was captured no later than that. Reads can be delayed but never
+ * early, so the earliest estimate over the last two windows (a window ends
+ * at each pong, about a second) is the tightest. The microphone's own
+ * hardware path (a few ms) is not included.
+ */
+class CaptureClock(private val rate: Int) {
+    private val lock = Any()
+    private var total = 0L // samples sent so far
+    private var index = 0 // the same as a wrapping u32 (protocol sample_index)
+    private var curMin = Double.POSITIVE_INFINITY
+    private var prevMin = Double.POSITIVE_INFINITY
+
+    /** [endIndex] = sample index after the chunk just sent, read at [nowUs]. */
+    fun onSent(endIndex: Int, nowUs: Long) = synchronized(lock) {
+        total += (endIndex - index).toLong() and 0xffffffffL
+        index = endIndex
+        // Phone time of sample 0 implied by this chunk.
+        val base = nowUs - total * 1e6 / rate
+        if (base < curMin) curMin = base
+    }
+
+    /** (sample index as u32, phone time in us it was captured), or null before any audio. */
+    fun anchor(): Pair<Long, Long>? = synchronized(lock) {
+        val base = minOf(curMin, prevMin)
+        prevMin = curMin
+        curMin = Double.POSITIVE_INFINITY
+        if (base.isInfinite()) return null
+        (index.toLong() and 0xffffffffL) to (base + total * 1e6 / rate).toLong()
+    }
+
+    companion object {
+        fun nowUs(): Long = SystemClock.elapsedRealtimeNanos() / 1000
     }
 }

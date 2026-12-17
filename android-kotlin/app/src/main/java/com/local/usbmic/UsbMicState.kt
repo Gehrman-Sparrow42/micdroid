@@ -35,6 +35,10 @@ data class NetReport(
     val jitterMs: Float,
     val targetMs: Float,
     val rttMs: Float,
+    /** Estimated capture-to-output latency, 0 if the PC does not know it yet. */
+    val latencyMs: Float = 0f,
+    /** Largest gap between packets at the PC in the last 10 s. */
+    val gapMs: Float = 0f,
 )
 
 enum class SourceMode(val audioSource: Int) {

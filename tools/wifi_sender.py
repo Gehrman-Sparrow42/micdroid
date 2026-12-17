@@ -93,18 +93,26 @@ def main() -> int:
 
     stop = threading.Event()
     reports = []
+    # (sample index after the last generated chunk, perf_counter when generated):
+    # the capture anchor a real phone sends in its pongs.
+    anchor = [None]
 
     def control_reader() -> None:
         try:
             while not stop.is_set():
                 m = recv_msg(ctl)
                 if m["t"] == "ping":
-                    send_msg(ctl, {"t": "pong", "t_pc": m["t_pc"]})
+                    pong = {"t": "pong", "t_pc": m["t_pc"], "t_ph": int(time.perf_counter() * 1e6)}
+                    if anchor[0] is not None:
+                        s, t = anchor[0]
+                        pong.update(cap_s=s & 0xFFFFFFFF, cap_t=int(t * 1e6))
+                    send_msg(ctl, pong)
                 elif m["t"] == "report":
                     reports.append(m)
                     if not args.quiet:
                         print("PC: loss {loss_pct:4.1f} %  jitter {jitter_ms:5.1f} ms  target {target_ms:5.1f} ms  "
-                              "recovered {recovered}  concealed {concealed}  late {late}  rtt {rtt_ms:.1f} ms"
+                              "recovered {recovered}  concealed {concealed}  late {late}  rtt {rtt_ms:.1f} ms  "
+                              "latency {latency_ms:.0f} ms  gap {gap_ms:.0f} ms"
                               .format(**m), flush=True)
                 elif m["t"] == "config":
                     config.update(m["config"])
@@ -190,6 +198,7 @@ def main() -> int:
 
             seq += 1
             sample_index += chunk
+            anchor[0] = (sample_index, now)
             due = start + sample_index / real_rate
             pause = due - time.perf_counter()
             if pause > 0:

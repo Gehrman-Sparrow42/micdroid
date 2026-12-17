@@ -1,6 +1,6 @@
 # Wi-Fi Desteği: Tasarım ve Uygulama Planı
 
-> Durum: **Faz 0 ve Faz 1 uygulandı** (bkz. §14). Faz 2-6 bekliyor. Hedef sürüm: protokol v2, masaüstü 0.3, Android 0.3.
+> Durum: **Faz 0, 1 ve 2'nin ölçüm kısmı uygulandı** (bkz. §14); Faz 2 kabul testi (5 GHz, ekran kapalı 30 dk) bekliyor. Faz 3-6 bekliyor. Hedef sürüm: protokol v2, masaüstü 0.3, Android 0.3.
 > Kararlar: gecikme ön ayarları seçilebilir (§6.5), QR eşleştirme ilk sürümde var (§4.4),
 > ham PCM Wi-Fi'da seçenek olarak kalıyor (§7).
 > Bu belge USB sürümünün (protokol v1, `docs/PROTOCOL.md`) üzerine kurulur; mevcut
@@ -471,3 +471,36 @@ Her faz kendi başına çalışır durumda biter, test edilir ve push'lanır.
 - Düzeltme: hedef hızlı düştüğünde tampon tek seferde kırpılıyordu (duyulur atlama). Ölçülen
   dalgalanma artık saniyede en fazla 3 ms düşüyor; tampon sürüklenme düzeltmesiyle
   atlamasız küçülüyor (111 -> 33 ms, ~60 sn).
+
+### Faz 2: ölçüm (uygulandı; kabul testi bekliyor)
+
+Wi-Fi kilidi, DSCP EF ve `bindSocket` Faz 1'de gelmişti. Bu fazda eklenenler:
+
+- **Saat ofseti:** `pong` artık telefon saatini (`t_ph`) ve bir yakalama çapası
+  (`cap_s`, `cap_t`) taşıyor. PC son 16 pong'dan en düşük RTT'li olanla ofseti
+  hesaplıyor (`measure.rs`). Telefonda çapa, son iki saniyedeki en erken okuma
+  tahmini (okuma geç kalabilir, erken olamaz). Mikrofonun donanım yolu dahil değil.
+- **Uçtan uca gecikme (tahmin):** tek yön gecikme medyanı (yakalama -> PC'ye varış,
+  10 ms çerçeve dahil) + ring tamponu + çıkış periyodu × 1.5. VB-Cable'ın kendi
+  tamponu dahil değil. PC arayüzünde "Latency (estimate)", telefonda durum kartında.
+- **Paket arası boşluk:** oturum boyu 1 ms'lik histogram; her 60 sn'de ve oturum
+  sonunda logda p99 / max / 40 ms üstü sayısı ve tek yön gecikme yüzdelikleri
+  (`%LOCALAPPDATA%\usbmic\usbmic.log`, "wifi so far" / "wifi session").
+  Arayüzde son 10 sn'nin en uzun boşluğu. `RUST_LOG=usbmic::net=debug` ile her
+  40 ms üstü boşluk, son ping'e göre zamanıyla loglanır.
+- Eski telefon uygulaması (alanlar yok) çalışmaya devam eder; gecikme "unknown" görünür.
+
+Loopback (`wifi_sender.py --jitter 20 --loss 1`): tek yön medyan 24 ms, p99 31 ms,
+en uzun boşluk 31 ms, tahmini uçtan uca 69 ms.
+
+Telefonla ilk ölçüm (POCO X6 Pro, 2.4 GHz kanal 12, ekran açık, Dengeli; PC Wi-Fi):
+
+- Tek yön gecikme medyanı **16 ms**, p95 57 ms, p99 97 ms; paket boşluğu p99 34 ms, max 99 ms.
+- **Saniyede tam bir kez ~90 ms boşluk** var (60 sn'de 59). Telefon tarafı temiz
+  (okuma boşluğu ≤ 17 ms, gönderim ≤ 6 ms), yani boşluk Wi-Fi yolunda. Fazı ping'e
+  bağlı değil: oturum yeniden başlayınca ping'den 452 ms sonradan 864 ms sonraya
+  kaydı. Yani kaynak bizim kontrol trafiğimiz değil; adaylar telefonda 2.4 GHz
+  radyo paylaşımı (Bluetooth kapalı ama BLE taraması açık), güç tasarrufu ya da
+  router/PC sürücüsü. Tampon bunu karşılıyor (kayıp 0), ama gecikmeyi ~90 ms yukarı itiyor.
+- Aynı router'ın 5 GHz ağı (`Zyxel_35A1_5G`, 5200 MHz) telefonun menzilinde; kabul
+  testi plana göre orada yapılmalı.

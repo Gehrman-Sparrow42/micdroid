@@ -29,6 +29,7 @@
     <string name="pc_address_hint">PC uygulamasında \"Allow Wi-Fi connections\" altında yazar, örn. 192.168.1.20</string>
     <string name="hint_stopped_wifi">PC adresini gir ve Başlat\'a bas.</string>
     <string name="hint_no_pc_wifi">PC ile aynı Wi-Fi\'da mısın? PC uygulamasında \"Allow Wi-Fi connections\" açık mı? Her saniye yeniden deneniyor.</string>
+    <string name="net_latency">Gecikme ≈ %1$.0f ms · en uzun paket boşluğu %2$.0f ms</string>
     <string name="net_stats">Kayıp %%%1$.1f · titreşim %2$.0f ms · tampon %3$.0f ms · RTT %4$.0f ms</string>
     <string name="local_network_denied">Wi-Fi modu için yerel ağ izni gerekli.</string>
     <string name="battery_title">Pil optimizasyonu açık</string>

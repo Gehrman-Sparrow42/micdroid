@@ -74,10 +74,27 @@ During the session:
 | Message | Direction | When | Fields |
 |---|---|---|---|
 | `ping` | PC -> phone | every 1 s | `t_pc`: PC clock in us since the session started |
-| `pong` | phone -> PC | reply to ping | `t_pc` echoed (gives the round-trip time) |
-| `report` | PC -> phone | every 1 s | `loss_pct`, `late`, `concealed`, `recovered`, `jitter_ms`, `target_ms`, `rtt_ms` |
+| `pong` | phone -> PC | reply to ping | `t_pc` echoed (gives the round-trip time); optional `t_ph`, `cap_s`, `cap_t` (below) |
+| `report` | PC -> phone | every 1 s | `loss_pct`, `late`, `concealed`, `recovered`, `jitter_ms`, `target_ms`, `rtt_ms`, `latency_ms`, `gap_ms` |
 | `config` | PC -> phone | when the latency preset changes | `config` (same shape as in `welcome`) |
 | `bye` | either | on clean shutdown | |
+
+Latency measurement fields in `pong` (all optional; a phone without them
+gets no latency estimate):
+
+- `t_ph`: the phone's monotonic clock (us) when it replied. With the ping's
+  send and receive times the PC estimates the clock offset NTP-style, using
+  the lowest round trip of the last 16 pongs.
+- `cap_s`, `cap_t`: capture anchor. Sample index `cap_s` (u32, the index
+  after the last chunk sent) was read from the microphone at phone time
+  `cap_t` (us). The phone takes the earliest estimate over the last two
+  seconds, since reads can be late but never early. The microphone's own
+  hardware path is not included.
+
+In `report`, `latency_ms` is the PC's estimate from capture to the VB-Cable
+input (median one-way delay + ring buffer + output period; 0 while
+unknown) and `gap_ms` the largest gap between packet arrivals in the last
+10 s.
 
 Either side treats 3-4 s without any control message as a dead link. The
 phone reconnects 1 s after any failure; a new session replaces the old one.

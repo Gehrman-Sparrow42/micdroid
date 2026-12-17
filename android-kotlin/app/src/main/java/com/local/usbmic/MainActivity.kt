@@ -380,6 +380,13 @@ private fun StatusCard(link: Link, error: String?, connection: Connection, repor
                     fontSize = 13.sp,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
+                if (report.latencyMs > 0f) {
+                    Text(
+                        stringResource(R.string.net_latency, report.latencyMs, report.gapMs),
+                        fontSize = 13.sp,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
             }
         }
     }
