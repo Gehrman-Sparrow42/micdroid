@@ -12,7 +12,8 @@ use crate::audio;
 use crate::controller::Controller;
 use crate::dsp::{db_to_lin, LIMITER_LOOKAHEAD_MS};
 use crate::icon_draw::{render_icon, ICON_BLUE};
-use crate::server;
+use crate::latency::{self, Preset, Transport};
+use crate::net;
 use crate::settings::{Settings, FPS_CHOICES};
 use crate::state::{AdbStatus, OutputStatus};
 
@@ -53,6 +54,9 @@ pub struct App {
     /// drag to end).
     dirty: bool,
     autostart_error: Option<String>,
+    /// PC address to type into the phone (refreshed every few seconds).
+    lan_ip: Option<std::net::Ipv4Addr>,
+    lan_ip_checked: Instant,
     /// Start of the previous frame, for the FPS limit and meter decay.
     last_frame: Instant,
     frame_dt: f32,
@@ -98,6 +102,8 @@ impl App {
             kbps: 0.0,
             dirty: false,
             autostart_error: None,
+            lan_ip: net::primary_ipv4(),
+            lan_ip_checked: Instant::now(),
             last_frame: Instant::now(),
             frame_dt: 0.0,
         }
@@ -211,6 +217,11 @@ impl eframe::App for App {
         let client = sh.client.lock().unwrap().clone();
         let output = sh.output.lock().unwrap().clone();
         let server_err = sh.server_error.lock().unwrap().clone();
+        let listen = sh.listen_addr.lock().unwrap().clone();
+        if self.lan_ip_checked.elapsed() > Duration::from_secs(5) {
+            self.lan_ip = net::primary_ipv4();
+            self.lan_ip_checked = Instant::now();
+        }
 
         // Work on a copy; anything changed is pushed back below.
         let before = self.ctl.settings();
@@ -220,7 +231,7 @@ impl eframe::App for App {
             egui::ScrollArea::vertical().show(ui, |ui| {
                 ui.heading("USB Mic");
                 ui.add_space(6.0);
-                status_grid(ui, &adb, &client, &output, &server_err, self.kbps);
+                status_grid(ui, &adb, &client, &output, &server_err, &listen, self.kbps);
 
                 if let OutputStatus::Running { device, .. } = &output {
                     if !device.contains(audio::PREFERRED_DEVICE) {
@@ -232,6 +243,9 @@ impl eframe::App for App {
                         ui.weak("In Discord/OBS/etc. pick \"CABLE Output (VB-Audio Virtual Cable)\" as the microphone.");
                     }
                 }
+
+                ui.separator();
+                self.connection_section(ui, &mut s);
 
                 ui.separator();
                 self.device_row(ui, &mut s);
@@ -254,26 +268,53 @@ impl eframe::App for App {
                 processing_section(ui, &mut s, sh.gate_open.load(Ordering::Relaxed), self.reduction_db);
 
                 ui.separator();
-                ui.collapsing("Latency & diagnostics", |ui| {
-                    ui.horizontal(|ui| {
-                        ui.label("Jitter buffer target");
-                        ui.add(egui::Slider::new(&mut s.target_ms, 10.0..=150.0).suffix(" ms"));
-                    });
+                latency_section(ui, &mut s);
+                ui.collapsing("Diagnostics", |ui| {
+                    let transport = Transport::from_u8(sh.transport.load(Ordering::Relaxed));
                     egui::Grid::new("diag").num_columns(2).show(ui, |ui| {
                         ui.label("Buffer fill");
                         ui.label(format!("{:.1} ms", sh.fill_ms.get()));
                         ui.end_row();
                         ui.label("Target in use");
                         let eff = sh.effective_target_ms.get();
-                        if eff > s.target_ms + 0.5 {
-                            ui.colored_label(AMBER, format!("{eff:.0} ms (raised: phone sends audio in bursts)"));
+                        let preset = s.latency_preset;
+                        let (min, _) = latency::bounds(preset, transport, s.target_ms);
+                        if transport != Transport::None && eff > min + 0.5 {
+                            let why = if transport == Transport::Wifi {
+                                "raised for network jitter"
+                            } else {
+                                "raised: phone sends audio in bursts"
+                            };
+                            ui.colored_label(AMBER, format!("{eff:.0} ms ({why})"));
                         } else {
                             ui.label(format!("{eff:.0} ms"));
                         }
                         ui.end_row();
-                        ui.label("Max packet gap");
-                        ui.label(format!("{:.0} ms", sh.arrival_gap_ms.get()));
-                        ui.end_row();
+                        if transport == Transport::Wifi {
+                            ui.label("Network jitter (p95)");
+                            ui.label(format!("{:.1} ms", sh.net_jitter_ms.get()));
+                            ui.end_row();
+                            ui.label("Packet loss");
+                            ui.label(format!("{:.1} %", sh.net_loss_pct.get()));
+                            ui.end_row();
+                            ui.label("Recovered / concealed");
+                            ui.label(format!(
+                                "{} / {}",
+                                sh.net_recovered.load(Ordering::Relaxed),
+                                sh.net_concealed.load(Ordering::Relaxed)
+                            ));
+                            ui.end_row();
+                            ui.label("Late packets");
+                            ui.label(sh.net_late.load(Ordering::Relaxed).to_string());
+                            ui.end_row();
+                            ui.label("Round trip");
+                            ui.label(format!("{:.0} ms", sh.rtt_ms.get()));
+                            ui.end_row();
+                        } else {
+                            ui.label("Max packet gap");
+                            ui.label(format!("{:.0} ms", sh.arrival_gap_ms.get()));
+                            ui.end_row();
+                        }
                         ui.label("Drift correction");
                         ui.label(format!("{:+.0} ppm", sh.ratio_ppm.get()));
                         ui.end_row();
@@ -312,6 +353,40 @@ impl eframe::App for App {
 }
 
 impl App {
+    fn connection_section(&mut self, ui: &mut egui::Ui, s: &mut Settings) {
+        ui.horizontal(|ui| {
+            ui.checkbox(&mut s.wifi_enabled, "Allow Wi-Fi connections").on_hover_text(
+                "Listen on the local network (TCP 5000, UDP 5001) as well as the USB tunnel. Off: USB only.",
+            );
+        });
+        if !s.wifi_enabled {
+            ui.weak("USB only. Turn this on to connect the phone over Wi-Fi.");
+            return;
+        }
+        ui.horizontal(|ui| {
+            ui.label("PC address for the phone:");
+            match self.lan_ip {
+                Some(ip) => {
+                    let text = ip.to_string();
+                    ui.monospace(egui::RichText::new(&text).strong());
+                    if ui.small_button("Copy").clicked() {
+                        ui.ctx().copy_text(text);
+                    }
+                }
+                None => {
+                    ui.colored_label(AMBER, "no network connection");
+                }
+            }
+        });
+        if let Some(e) = self.ctl.shared.udp_error.lock().unwrap().clone() {
+            ui.colored_label(RED, e);
+        }
+        ui.weak(
+            "Phone and PC must be on the same network. If the phone cannot connect, set this network \
+             to Private in Windows settings or allow USB Mic in Windows Firewall.",
+        );
+    }
+
     fn device_row(&mut self, ui: &mut egui::Ui, s: &mut Settings) {
         ui.horizontal(|ui| {
             ui.label("Output device");
@@ -383,6 +458,7 @@ fn status_grid(
     client: &Option<crate::state::ClientInfo>,
     output: &OutputStatus,
     server_err: &Option<String>,
+    listen: &str,
     kbps: f32,
 ) {
     egui::Grid::new("status").num_columns(3).spacing([8.0, 6.0]).show(ui, |ui| {
@@ -405,9 +481,13 @@ fn status_grid(
             (Some(false), e.clone())
         } else if let Some(c) = client {
             let ch = if c.channels == 1 { "mono" } else { "stereo" };
-            (Some(true), format!("streaming {} Hz {ch} - {kbps:.0} KB/s", c.sample_rate))
+            let via = match c.transport {
+                Transport::Wifi => format!("Wi-Fi ({}, {})", c.name, c.addr),
+                _ => "USB".to_string(),
+            };
+            (Some(true), format!("{via} - {} Hz {ch} - {kbps:.0} KB/s", c.sample_rate))
         } else {
-            (None, format!("waiting on 127.0.0.1:{} - press Start in the app", server::PORT))
+            (None, format!("waiting on {listen} - press Start in the app"))
         };
         status_dot(ui, ok);
         ui.label("Phone");
@@ -482,4 +562,30 @@ fn processing_section(ui: &mut egui::Ui, s: &mut Settings, gate_open: bool, redu
             ui.end_row();
         });
     });
+}
+
+fn latency_section(ui: &mut egui::Ui, s: &mut Settings) {
+    ui.horizontal(|ui| {
+        ui.label("Latency");
+        egui::ComboBox::from_id_salt("preset")
+            .selected_text(s.latency_preset.label())
+            .show_ui(ui, |ui| {
+                for p in Preset::ALL {
+                    ui.selectable_value(&mut s.latency_preset, p, p.label())
+                        .on_hover_text(p.hint());
+                }
+            });
+        ui.weak(s.latency_preset.hint());
+    });
+    if s.latency_preset == Preset::Custom {
+        egui::Grid::new("custom_latency").num_columns(2).show(ui, |ui| {
+            ui.label("    Minimum buffer");
+            ui.add(egui::Slider::new(&mut s.target_ms, 10.0..=300.0).suffix(" ms"));
+            ui.end_row();
+            ui.label("    Redundant packets");
+            ui.checkbox(&mut s.redundancy, "send every frame twice (Wi-Fi)")
+                .on_hover_text("Doubles the bandwidth; a single lost packet is then fully restored.");
+            ui.end_row();
+        });
+    }
 }

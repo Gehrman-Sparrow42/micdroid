@@ -19,6 +19,24 @@ enum class Link {
     MIC_ERROR,
 }
 
+/** How the phone reaches the PC. */
+enum class Connection {
+    /** `adb reverse` tunnel over the USB cable (protocol v1). */
+    USB,
+    /** Directly over the local network (protocol v2: TCP control + UDP audio). */
+    WIFI,
+}
+
+/** Receiver statistics the PC sends every second over Wi-Fi. */
+data class NetReport(
+    val lossPct: Float,
+    val concealed: Long,
+    val recovered: Long,
+    val jitterMs: Float,
+    val targetMs: Float,
+    val rttMs: Float,
+)
+
 enum class SourceMode(val audioSource: Int) {
     /** Hardware noise suppression / echo cancellation (if the device has it). */
     VOICE(MediaRecorder.AudioSource.VOICE_COMMUNICATION),
@@ -40,6 +58,11 @@ object UsbMicState {
     val source = MutableStateFlow(SourceMode.VOICE)
     val errorMessage = MutableStateFlow<String?>(null)
     val bytesSent = MutableStateFlow(0L)
+    val connection = MutableStateFlow(Connection.USB)
+    /** PC address for Wi-Fi mode (IP or host name). */
+    val pcHost = MutableStateFlow("")
+    /** Latest PC report while streaming over Wi-Fi, else null. */
+    val netReport = MutableStateFlow<NetReport?>(null)
 
     /**
      * True between the user pressing Start and Stop. Persisted so that, if the
@@ -56,6 +79,9 @@ object UsbMicState {
         source.value = runCatching { SourceMode.valueOf(p.getString("source", null) ?: "") }
             .getOrDefault(SourceMode.VOICE)
         wantStreaming = p.getBoolean("want_streaming", false)
+        connection.value = runCatching { Connection.valueOf(p.getString("connection", null) ?: "") }
+            .getOrDefault(Connection.USB)
+        pcHost.value = p.getString("pc_host", "") ?: ""
     }
 
     fun setWantStreaming(context: Context, want: Boolean) {
@@ -67,6 +93,8 @@ object UsbMicState {
         context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit {
             putBoolean("muted", muted.value)
             putString("source", source.value.name)
+            putString("connection", connection.value.name)
+            putString("pc_host", pcHost.value.trim())
         }
     }
 }

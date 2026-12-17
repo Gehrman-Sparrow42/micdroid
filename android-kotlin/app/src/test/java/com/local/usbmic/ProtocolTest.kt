@@ -26,6 +26,42 @@ class ProtocolTest {
     }
 
     @Test
+    fun wifiAudioPacketMatchesSpec() {
+        val buf = ByteArray(Protocol2.maxPacketLen(2))
+        val len = Protocol2.buildAudio(
+            buf, sessionId = 0x11223344, seq = 7, sampleIndex = 0x0102,
+            muted = false, pcm = shortArrayOf(1, -2), n = 2, prev = null, prevBytes = 0,
+        )
+        assertEquals(16 + 2 + 4, len)
+        // version 2, type audio, flags 0, codec pcm16
+        assertArrayEquals(byteArrayOf(2, 1, 0, 0), buf.copyOfRange(0, 4))
+        assertArrayEquals(byteArrayOf(0x44, 0x33, 0x22, 0x11), buf.copyOfRange(4, 8))
+        assertArrayEquals(byteArrayOf(7, 0, 0, 0), buf.copyOfRange(8, 12))
+        assertArrayEquals(byteArrayOf(2, 1, 0, 0), buf.copyOfRange(12, 16))
+        // u16 length 4, then samples LE
+        assertArrayEquals(byteArrayOf(4, 0, 1, 0, 0xFE.toByte(), 0xFF.toByte()), buf.copyOfRange(16, 22))
+    }
+
+    @Test
+    fun wifiPacketCarriesRedundantFrame() {
+        val buf = ByteArray(Protocol2.maxPacketLen(2))
+        val prev = byteArrayOf(9, 8, 7, 6)
+        val len = Protocol2.buildAudio(buf, 1, 2, 3, muted = true, pcm = shortArrayOf(5, 5), n = 2, prev = prev, prevBytes = 4)
+        assertEquals(16 + 2 + 4 + 2 + 4, len)
+        assertEquals((Protocol2.FLAG_REDUNDANT or Protocol2.FLAG_MUTED).toByte(), buf[2])
+        // muted: zeros in the primary frame
+        assertArrayEquals(byteArrayOf(4, 0, 0, 0, 0, 0), buf.copyOfRange(16, 22))
+        assertArrayEquals(byteArrayOf(4, 0, 9, 8, 7, 6), buf.copyOfRange(22, 28))
+    }
+
+    @Test
+    fun controlFrameIsLengthPrefixed() {
+        val f = Protocol2.frame("{\"t\":\"bye\"}")
+        assertArrayEquals(byteArrayOf(11, 0, 0, 0), f.copyOfRange(0, 4))
+        assertEquals("{\"t\":\"bye\"}", String(f, 4, f.size - 4))
+    }
+
+    @Test
     fun peakHandlesExtremes() {
         assertEquals(1f, Protocol.peak(shortArrayOf(0, Short.MIN_VALUE), 2), 1e-6f)
         assertEquals(0.5f, Protocol.peak(shortArrayOf(16384, -100), 2), 1e-4f)

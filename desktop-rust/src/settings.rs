@@ -6,6 +6,7 @@ use std::sync::atomic::Ordering;
 use serde::{Deserialize, Serialize};
 
 use crate::dsp::db_to_lin;
+use crate::latency::Preset;
 use crate::state::Shared;
 
 pub const FPS_CHOICES: [u32; 4] = [10, 15, 30, 60];
@@ -17,7 +18,13 @@ pub struct Settings {
     pub device: Option<String>,
     pub gain_db: f32,
     pub muted: bool,
+    pub latency_preset: Preset,
+    /// Minimum jitter buffer for the Custom preset (ms).
     pub target_ms: f32,
+    /// Send every frame twice (Custom preset only).
+    pub redundancy: bool,
+    /// Accept connections over the network (Wi-Fi). Off: USB only.
+    pub wifi_enabled: bool,
     /// Start hidden in the tray when Windows starts.
     pub autostart: bool,
 
@@ -39,7 +46,10 @@ impl Default for Settings {
             device: None,
             gain_db: 0.0,
             muted: false,
+            latency_preset: Preset::Balanced,
             target_ms: 30.0,
+            redundancy: false,
+            wifi_enabled: false,
             autostart: true,
             gate_enabled: false,
             gate_threshold_db: -50.0,
@@ -89,6 +99,9 @@ impl Settings {
         shared.gain.set(db_to_lin(self.gain_db));
         shared.muted.store(self.muted, Ordering::Relaxed);
         shared.target_ms.set(self.target_ms);
+        shared.preset.store(self.latency_preset.to_u8(), Ordering::Relaxed);
+        shared.redundancy_custom.store(self.redundancy, Ordering::Relaxed);
+        shared.wifi_enabled.store(self.wifi_enabled, Ordering::Relaxed);
         shared.gate_enabled.store(self.gate_enabled, Ordering::Relaxed);
         shared.gate_threshold.set(db_to_lin(self.gate_threshold_db));
         shared.limiter_enabled.store(self.limiter_enabled, Ordering::Relaxed);
@@ -118,5 +131,7 @@ mod tests {
         assert!(!s.limiter_enabled);
         assert_eq!(s.limiter_ceiling_db, -1.0);
         assert_eq!(s.fps_limit, 30);
+        assert_eq!(s.latency_preset, Preset::Balanced);
+        assert!(!s.wifi_enabled, "network access must stay opt-in");
     }
 }

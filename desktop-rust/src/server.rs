@@ -1,17 +1,25 @@
-//! TCP receiver: accepts the phone connection (via `adb reverse`), validates
-//! the hello, converts i16 PCM to f32 and pushes it into the ring buffer.
+//! TCP listener on port 5000. Dispatches on the first four bytes:
+//! `PMIC` = protocol v1 (USB, raw PCM over this TCP connection),
+//! `PMC2` = protocol v2 (Wi-Fi, control over TCP and audio over UDP, see
+//! `net.rs`).
+//!
+//! The listener binds to 127.0.0.1 (USB tunnel only) unless Wi-Fi is
+//! enabled, in which case it binds to all interfaces. It re-binds when that
+//! setting changes.
 
 use std::io::{ErrorKind, Read, Write};
-use std::net::{Shutdown, TcpListener, TcpStream};
+use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use anyhow::{bail, Context, Result};
-use ringbuf::traits::{Observer, Producer};
 use ringbuf::HeapProd;
 
-use crate::dsp::{Gate, Limiter};
+use crate::latency::Transport;
+use crate::net::{self, UdpRoute};
+use crate::pipeline::Pipeline;
+use crate::proto::{self, Msg};
 use crate::state::{ClientInfo, Shared};
 
 pub const PORT: u16 = 5000;
@@ -56,87 +64,147 @@ pub fn parse_hello(b: &[u8; HELLO_LEN]) -> Result<Hello> {
     Ok(h)
 }
 
-/// Spawn the listener thread. Returns immediately.
+/// Spawn the listener thread (and the UDP receiver). Returns immediately.
 pub fn spawn(shared: Arc<Shared>, producer: SharedProducer) {
+    let route = Arc::new(UdpRoute::default());
+    net::spawn_udp(shared.clone(), route.clone());
     std::thread::Builder::new()
         .name("tcp-listener".into())
         .spawn(move || {
-            let listener = loop {
-                match TcpListener::bind(("127.0.0.1", PORT)) {
-                    Ok(l) => break l,
+            // Handle of the currently active connection so a newcomer can kick it.
+            let active: Arc<ActiveConn> = Arc::new(Mutex::new(None));
+            loop {
+                let ip = net::bind_ip(&shared);
+                let listener = match TcpListener::bind((std::net::Ipv4Addr::from(ip), PORT)) {
+                    Ok(l) => l,
                     Err(e) => {
-                        let msg = format!("cannot listen on 127.0.0.1:{PORT}: {e}");
+                        let msg = format!("cannot listen on {}:{PORT}: {e}", net::fmt_ip(ip));
                         log::error!("{msg}");
                         *shared.server_error.lock().unwrap() = Some(msg);
                         std::thread::sleep(Duration::from_secs(2));
-                    }
-                }
-            };
-            *shared.server_error.lock().unwrap() = None;
-            log::info!("listening on 127.0.0.1:{PORT}");
-
-            // Handle of the currently active connection so a newcomer can kick it.
-            let active: Arc<ActiveConn> = Arc::new(Mutex::new(None));
-
-            for conn in listener.incoming() {
-                let stream = match conn {
-                    Ok(s) => s,
-                    Err(e) => {
-                        log::warn!("accept failed: {e}");
                         continue;
                     }
                 };
-                let shared = shared.clone();
-                let producer = producer.clone();
-                let active = active.clone();
-                std::thread::Builder::new()
-                    .name("tcp-client".into())
-                    .spawn(move || {
-                        let peer = stream
-                            .peer_addr()
-                            .map(|a| a.to_string())
-                            .unwrap_or_else(|_| "?".into());
-                        if let Err(e) = handle_client(stream, &peer, &shared, &producer, &active) {
-                            log::info!("client {peer} ended: {e:#}");
+                // Non-blocking accept so the setting can be re-checked.
+                listener.set_nonblocking(true).ok();
+                *shared.server_error.lock().unwrap() = None;
+                *shared.listen_addr.lock().unwrap() = format!("{}:{PORT}", net::fmt_ip(ip));
+                log::info!("listening on {}:{PORT}", net::fmt_ip(ip));
+
+                while net::bind_ip(&shared) == ip {
+                    let (stream, peer) = match listener.accept() {
+                        Ok(c) => c,
+                        Err(e) if e.kind() == ErrorKind::WouldBlock => {
+                            std::thread::sleep(Duration::from_millis(100));
+                            continue;
                         }
-                    })
-                    .expect("spawn client thread");
+                        Err(e) => {
+                            log::warn!("accept failed: {e}");
+                            std::thread::sleep(Duration::from_millis(100));
+                            continue;
+                        }
+                    };
+                    // Accepted sockets inherit non-blocking mode on Windows.
+                    stream.set_nonblocking(false).ok();
+                    let shared = shared.clone();
+                    let producer = producer.clone();
+                    let active = active.clone();
+                    let route = route.clone();
+                    std::thread::Builder::new()
+                        .name("tcp-client".into())
+                        .spawn(move || {
+                            if let Err(e) = handle_client(stream, peer, &shared, &producer, &active, &route) {
+                                log::info!("client {peer} ended: {e:#}");
+                            }
+                        })
+                        .expect("spawn client thread");
+                }
+                log::info!("Wi-Fi setting changed, re-binding TCP");
             }
         })
         .expect("spawn listener thread");
 }
 
+/// Make this connection the active one: shut the previous one down (its
+/// thread then releases the producer) and remember ours.
+fn take_over(active: &ActiveConn, stream: &TcpStream) -> u64 {
+    let my_id = NEXT_CONN_ID.fetch_add(1, Ordering::Relaxed);
+    let mut a = active.lock().unwrap();
+    if let Some((_, old)) = a.take() {
+        let _ = old.shutdown(Shutdown::Both);
+    }
+    *a = stream.try_clone().ok().map(|s| (my_id, s));
+    my_id
+}
+
+fn release(active: &ActiveConn, my_id: u64) {
+    let mut a = active.lock().unwrap();
+    if a.as_ref().is_some_and(|(id, _)| *id == my_id) {
+        *a = None;
+    }
+}
+
 fn handle_client(
     mut stream: TcpStream,
-    peer: &str,
+    peer: SocketAddr,
     shared: &Shared,
     producer: &SharedProducer,
     active: &ActiveConn,
+    route: &UdpRoute,
 ) -> Result<()> {
     stream.set_nodelay(true).ok();
     stream.set_read_timeout(Some(READ_TIMEOUT))?;
 
+    let mut magic = [0u8; 4];
+    stream.read_exact(&mut magic).context("reading hello")?;
+    match &magic {
+        b"PMIC" => handle_v1(stream, peer, magic, shared, producer, active),
+        m if m == proto::MAGIC_V2 => {
+            let (name, rate, _ch) = match net::read_hello(&mut stream) {
+                Ok(h) => h,
+                Err(e) => {
+                    let _ = proto::write_msg(&mut stream, &Msg::Reject { reason: format!("{e:#}") });
+                    return Err(e);
+                }
+            };
+            let my_id = take_over(active, &stream);
+            let result = {
+                let mut prod = producer.lock().unwrap();
+                net::run_session(stream, peer, name, rate, shared, &mut prod, route)
+            };
+            release(active, my_id);
+            result
+        }
+        other => bail!("unknown protocol magic {other:?}"),
+    }
+}
+
+fn handle_v1(
+    mut stream: TcpStream,
+    peer: SocketAddr,
+    magic: [u8; 4],
+    shared: &Shared,
+    producer: &SharedProducer,
+    active: &ActiveConn,
+) -> Result<()> {
     let mut hello_buf = [0u8; HELLO_LEN];
-    stream
-        .read_exact(&mut hello_buf)
-        .context("reading hello")?;
+    hello_buf[..4].copy_from_slice(&magic);
+    stream.read_exact(&mut hello_buf[4..]).context("reading hello")?;
     let hello = match parse_hello(&hello_buf) {
-        Ok(h) => h,
+        Ok(h) if peer.ip().is_loopback() => h,
+        Ok(_) => {
+            // v1 is unauthenticated raw PCM: only accept it through the
+            // USB tunnel, never from the network.
+            let _ = stream.write_all(b"PMER");
+            bail!("protocol v1 is only accepted from the USB tunnel");
+        }
         Err(e) => {
             let _ = stream.write_all(b"PMER");
             return Err(e);
         }
     };
 
-    // Kick the previous client (its read() fails, it drops the producer lock).
-    let my_id = NEXT_CONN_ID.fetch_add(1, Ordering::Relaxed);
-    {
-        let mut a = active.lock().unwrap();
-        if let Some((_, old)) = a.take() {
-            let _ = old.shutdown(Shutdown::Both);
-        }
-        *a = stream.try_clone().ok().map(|s| (my_id, s));
-    }
+    let my_id = take_over(active, &stream);
     let mut prod = producer.lock().unwrap();
 
     stream.write_all(b"PMOK").context("sending ack")?;
@@ -146,22 +214,22 @@ fn handle_client(
     );
 
     shared.input_rate.store(hello.sample_rate, Ordering::Relaxed);
+    shared.transport.store(Transport::Usb as u8, Ordering::Relaxed);
     shared.stream_generation.fetch_add(1, Ordering::Release);
     *shared.client.lock().unwrap() = Some(ClientInfo {
         sample_rate: hello.sample_rate,
         channels: hello.channels,
+        transport: Transport::Usb,
+        name: "USB".into(),
+        addr: peer.ip().to_string(),
     });
 
     let result = receive_loop(&mut stream, hello, shared, &mut prod);
 
     *shared.client.lock().unwrap() = None;
     shared.input_rate.store(0, Ordering::Relaxed);
-    {
-        let mut a = active.lock().unwrap();
-        if a.as_ref().is_some_and(|(id, _)| *id == my_id) {
-            *a = None;
-        }
-    }
+    shared.transport.store(Transport::None as u8, Ordering::Relaxed);
+    release(active, my_id);
     result
 }
 
@@ -176,9 +244,7 @@ fn receive_loop(
     let mut buf = vec![0u8; 8192];
     let mut pending = 0usize; // bytes of a partial frame kept at buf[0..pending]
     let mut mono: Vec<f32> = Vec::with_capacity(4096);
-    // Optional processors: allocated only while switched on.
-    let mut gate: Option<Gate> = None;
-    let mut limiter: Option<Limiter> = None;
+    let mut pipeline = Pipeline::new(hello.sample_rate);
     // Arrival-timing diagnostics (debug log every 5 s).
     let mut win_start = Instant::now();
     let mut last_rx: Option<Instant> = None;
@@ -224,65 +290,15 @@ fn receive_loop(
         let avail = pending + n;
         let whole = avail / frame_bytes * frame_bytes;
 
-        let gain = shared.gain.get();
-        let muted = shared.muted.load(Ordering::Relaxed);
-        let rate = hello.sample_rate;
-
-        let gate_threshold = shared.gate_threshold.get();
-        if shared.gate_enabled.load(Ordering::Relaxed) {
-            gate.get_or_insert_with(|| Gate::new(rate));
-        } else {
-            gate = None;
-        }
-        let boost = shared.limiter_boost.get();
-        let ceiling_db = shared.limiter_ceiling_db.get();
-        let release_ms = shared.limiter_release_ms.get();
-        if shared.limiter_enabled.load(Ordering::Relaxed) {
-            limiter
-                .get_or_insert_with(|| Limiter::new(rate, ceiling_db, release_ms))
-                .set_params(ceiling_db, release_ms);
-        } else {
-            limiter = None;
-        }
-
-        let mut in_peak = 0f32;
-        let mut out_peak = 0f32;
         mono.clear();
         for frame in buf[..whole].chunks_exact(frame_bytes) {
             let mut s = 0f32;
             for c in 0..ch {
                 s += i16::from_le_bytes([frame[2 * c], frame[2 * c + 1]]) as f32;
             }
-            let mut v = s / ch as f32 / 32768.0 * gain;
-            in_peak = in_peak.max(v.abs());
-            if let Some(g) = gate.as_mut() {
-                v = g.process(v, gate_threshold);
-            }
-            if let Some(l) = limiter.as_mut() {
-                v = l.process(v * boost);
-            }
-            let v = v.clamp(-1.0, 1.0);
-            out_peak = out_peak.max(v.abs());
-            mono.push(if muted { 0.0 } else { v });
+            mono.push(s / ch as f32 / 32768.0);
         }
-        shared.level_peak.fetch_max(in_peak.min(1.0));
-        shared.out_peak.fetch_max(out_peak);
-        match limiter.as_mut() {
-            Some(l) => shared.limiter_reduction_db.fetch_max(l.take_reduction_db().max(0.0)),
-            None => shared.limiter_reduction_db.set(0.0),
-        }
-        shared
-            .gate_open
-            .store(gate.as_ref().is_some_and(Gate::is_open), Ordering::Relaxed);
-
-        let free = prod.vacant_len();
-        let take = mono.len().min(free);
-        prod.push_slice(&mono[..take]);
-        if take < mono.len() {
-            shared
-                .overflow_drops
-                .fetch_add((mono.len() - take) as u64, Ordering::Relaxed);
-        }
+        pipeline.push(&mono, shared, prod);
 
         // Move the partial frame tail to the front.
         buf.copy_within(whole..avail, 0);

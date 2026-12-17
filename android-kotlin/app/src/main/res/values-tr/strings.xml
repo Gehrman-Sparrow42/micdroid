@@ -22,6 +22,15 @@
     <string name="source_voice_hint">Gürültü engelleme ve yankı iptali (görüşmeler için en iyisi).</string>
     <string name="source_mic_hint">Standart mikrofon ayarı.</string>
     <string name="source_raw_hint">İşlenmemiş ses, otomatik kazanç yok (OBS / kayıt için).</string>
+    <string name="connection_title">Bağlantı</string>
+    <string name="connection_usb">USB</string>
+    <string name="connection_wifi">Wi-Fi</string>
+    <string name="pc_address">PC adresi</string>
+    <string name="pc_address_hint">PC uygulamasında \"Allow Wi-Fi connections\" altında yazar, örn. 192.168.1.20</string>
+    <string name="hint_stopped_wifi">PC adresini gir ve Başlat\'a bas.</string>
+    <string name="hint_no_pc_wifi">PC ile aynı Wi-Fi\'da mısın? PC uygulamasında \"Allow Wi-Fi connections\" açık mı? Her saniye yeniden deneniyor.</string>
+    <string name="net_stats">Kayıp %%%1$.1f · titreşim %2$.0f ms · tampon %3$.0f ms · RTT %4$.0f ms</string>
+    <string name="local_network_denied">Wi-Fi modu için yerel ağ izni gerekli.</string>
     <string name="battery_title">Pil optimizasyonu açık</string>
     <string name="battery_body">Xiaomi/HyperOS arka planda aktarımı durdurabilir. Uygulamanın kısıtlamasız çalışmasına izin ver.</string>
     <string name="battery_action">Optimizasyonu kapat</string>

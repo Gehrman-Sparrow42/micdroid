@@ -13,7 +13,8 @@ use cpal::{FromSample, SampleFormat, SizedSample};
 use ringbuf::traits::{Consumer, Observer};
 use ringbuf::HeapCons;
 
-use crate::resample::{effective_target_ms, DriftResampler};
+use crate::latency;
+use crate::resample::DriftResampler;
 use crate::state::{OutputStatus, Shared};
 
 pub const PREFERRED_DEVICE: &str = "CABLE Input";
@@ -97,9 +98,13 @@ fn audio_thread(
             next_stats += Duration::from_secs(5);
             if shared.input_rate.load(Ordering::Relaxed) != 0 {
                 log::debug!(
-                    "fill {:.1} ms, drift {:+.0} ppm, underruns {}, overfill skips {}, ring drops {}",
+                    "fill {:.1} ms, drift {:+.0} ppm, callback {}..{} frames, max gap {:.1} ms, period {:.1} ms, underruns {}, overfill skips {}, ring drops {}",
                     shared.fill_ms.get(),
                     shared.ratio_ppm.get(),
+                    shared.cb_frames_min.swap(u32::MAX, Ordering::Relaxed),
+                    shared.cb_frames_max.swap(0, Ordering::Relaxed),
+                    shared.cb_gap_max_us.swap(0, Ordering::Relaxed) as f32 / 1000.0,
+                    shared.cb_period_us.get() / 1000.0,
                     shared.underruns.load(Ordering::Relaxed),
                     shared.overfill_skips.load(Ordering::Relaxed),
                     shared.overflow_drops.load(Ordering::Relaxed),
@@ -243,6 +248,19 @@ where
 
 /// Fill `e.scratch[..frames]` with mono samples at `out_rate`.
 fn render(shared: &Shared, e: &mut Engine, out_rate: u32, frames: usize) {
+    shared
+        .callback_ms
+        .fetch_max(frames as f32 * 1000.0 / out_rate as f32);
+    let now = crate::state::mono_us();
+    let prev = shared.cb_last_us.swap(now, Ordering::Relaxed);
+    shared.cb_frames_min.fetch_min(frames as u32, Ordering::Relaxed);
+    shared.cb_frames_max.fetch_max(frames as u32, Ordering::Relaxed);
+    if prev != 0 {
+        shared.cb_gap_max_us.fetch_max(now - prev, Ordering::Relaxed);
+        let dt = (now - prev) as f32;
+        let p = shared.cb_period_us.get();
+        shared.cb_period_us.set(if p == 0.0 { dt } else { p * 0.9 + dt * 0.1 });
+    }
     let in_rate = shared.input_rate.load(Ordering::Relaxed);
     let gen = shared.stream_generation.load(Ordering::Acquire);
 
@@ -279,7 +297,8 @@ fn render(shared: &Shared, e: &mut Engine, out_rate: u32, frames: usize) {
         e.resampler = Some(r);
     }
     let r = e.resampler.as_mut().unwrap();
-    let target_ms = effective_target_ms(shared.target_ms.get(), shared.arrival_gap_ms.get());
+
+    let target_ms = latency::current_target_ms(shared);
     shared.effective_target_ms.set(target_ms);
     let target = (target_ms as f64 * in_rate as f64 / 1000.0) as usize;
     r.process(&mut e.cons, &mut e.scratch[..frames], target);

@@ -23,6 +23,15 @@
     <string name="source_voice_hint">Noise suppression and echo cancellation (best for calls).</string>
     <string name="source_mic_hint">Standard microphone tuning.</string>
     <string name="source_raw_hint">Unprocessed audio, no gain control (for OBS / recording).</string>
+    <string name="connection_title">Connection</string>
+    <string name="connection_usb">USB</string>
+    <string name="connection_wifi">Wi-Fi</string>
+    <string name="pc_address">PC address</string>
+    <string name="pc_address_hint">Shown in the PC app under \"Allow Wi-Fi connections\", e.g. 192.168.1.20</string>
+    <string name="hint_stopped_wifi">Enter the PC address and press Start.</string>
+    <string name="hint_no_pc_wifi">Same Wi-Fi as the PC? \"Allow Wi-Fi connections\" on in the PC app? Retrying every second.</string>
+    <string name="net_stats">Loss %1$.1f%% · jitter %2$.0f ms · buffer %3$.0f ms · RTT %4$.0f ms</string>
+    <string name="local_network_denied">Local network permission is required for Wi-Fi mode.</string>
     <string name="battery_title">Battery optimization is on</string>
     <string name="battery_body">On Xiaomi/HyperOS the system may stop the stream in the background. Allow the app to run without restrictions.</string>
     <string name="battery_action">Disable optimization</string>

@@ -129,7 +129,11 @@ impl Controller {
         }
         let muted = sh.muted.load(Ordering::Relaxed);
         if let Some(c) = sh.client.lock().unwrap().clone() {
-            let text = format!("Streaming {} kHz", c.sample_rate / 1000);
+            let via = match c.transport {
+                crate::latency::Transport::Wifi => "Wi-Fi",
+                _ => "USB",
+            };
+            let text = format!("Streaming over {via}, {} kHz", c.sample_rate / 1000);
             return if muted {
                 (Status::Muted, format!("Muted ({text})"))
             } else {

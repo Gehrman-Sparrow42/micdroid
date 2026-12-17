@@ -1,0 +1,449 @@
+//! Protocol v2 sessions (Wi-Fi): control over TCP, audio over UDP.
+//!
+//! The TCP listener in `server.rs` hands connections that start with `PMC2`
+//! to `handle_session`. A single UDP thread receives all audio datagrams and
+//! routes them to the active session by `session_id`.
+
+use std::net::{SocketAddr, TcpStream, UdpSocket};
+use std::sync::atomic::Ordering;
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use anyhow::{bail, Context, Result};
+use ringbuf::traits::Observer;
+use ringbuf::HeapProd;
+
+use crate::latency::{self, Preset, Transport};
+use crate::pipeline::Pipeline;
+use crate::playout::Playout;
+use crate::proto::{self, Msg, StreamConfig, CODEC_PCM16, TYPE_AUDIO};
+use crate::state::{ClientInfo, Shared};
+
+/// Control link is considered dead after this long without any message
+/// (the phone answers a ping every second).
+const CONTROL_TIMEOUT: Duration = Duration::from_secs(3);
+const TICK: Duration = Duration::from_secs(1);
+/// How long before the next output callback the concealment decision is made.
+const DECISION_LEAD_US: u64 = 2_000;
+const MARGIN_SAMPLES: usize = 48;
+
+/// Time (`mono_us`) just before the next output callback, or None while
+/// the output is not running.
+fn decision_point_us(shared: &Shared) -> Option<u64> {
+    let last = shared.cb_last_us.load(Ordering::Relaxed);
+    let period = shared.cb_period_us.get() as u64;
+    if last == 0 || period == 0 {
+        return None;
+    }
+    let now = crate::state::mono_us();
+    let mut next = last + period;
+    while next + period / 2 < now {
+        next += period; // callbacks are late or the clock read raced one
+    }
+    Some(next.saturating_sub(DECISION_LEAD_US))
+}
+
+pub enum Event {
+    Packet {
+        seq: u32,
+        sample_index: u32,
+        primary: Vec<u8>,
+        redundant: Option<Vec<u8>>,
+        arrival: Instant,
+        from: SocketAddr,
+    },
+    Control(Msg),
+    ControlClosed(String),
+}
+
+/// Where the UDP thread delivers packets: (session id, channel) of the
+/// active v2 session.
+#[derive(Default)]
+pub struct UdpRoute(Mutex<Option<(u32, Sender<Event>)>>);
+
+impl UdpRoute {
+    fn set(&self, id: u32, tx: Sender<Event>) {
+        *self.0.lock().unwrap() = Some((id, tx));
+    }
+
+    fn clear(&self, id: u32) {
+        let mut r = self.0.lock().unwrap();
+        if r.as_ref().is_some_and(|(cur, _)| *cur == id) {
+            *r = None;
+        }
+    }
+
+    fn deliver(&self, id: u32, ev: Event) -> bool {
+        match &*self.0.lock().unwrap() {
+            Some((cur, tx)) if *cur == id => tx.send(ev).is_ok(),
+            _ => false,
+        }
+    }
+}
+
+/// Bind address for the network-facing sockets: all interfaces when Wi-Fi
+/// is allowed, loopback only otherwise (USB tunnel and local tests).
+pub fn bind_ip(shared: &Shared) -> [u8; 4] {
+    if shared.wifi_enabled.load(Ordering::Relaxed) {
+        [0, 0, 0, 0]
+    } else {
+        [127, 0, 0, 1]
+    }
+}
+
+/// Spawn the UDP receiver thread. It re-binds when the Wi-Fi setting changes.
+pub fn spawn_udp(shared: Arc<Shared>, route: Arc<UdpRoute>) {
+    std::thread::Builder::new()
+        .name("udp-rx".into())
+        .spawn(move || {
+            let mut buf = vec![0u8; 2048];
+            loop {
+                let ip = bind_ip(&shared);
+                let sock = match UdpSocket::bind((std::net::Ipv4Addr::from(ip), proto::UDP_PORT)) {
+                    Ok(s) => s,
+                    Err(e) => {
+                        let msg = format!("cannot bind UDP {}:{}: {e}", fmt_ip(ip), proto::UDP_PORT);
+                        log::error!("{msg}");
+                        *shared.udp_error.lock().unwrap() = Some(msg);
+                        std::thread::sleep(Duration::from_secs(2));
+                        continue;
+                    }
+                };
+                *shared.udp_error.lock().unwrap() = None;
+                log::info!("UDP audio on {}:{}", fmt_ip(ip), proto::UDP_PORT);
+                sock.set_read_timeout(Some(Duration::from_millis(200))).ok();
+                while bind_ip(&shared) == ip {
+                    let (n, from) = match sock.recv_from(&mut buf) {
+                        Ok(x) => x,
+                        Err(_) => continue, // timeout (or ICMP noise on Windows)
+                    };
+                    let arrival = Instant::now();
+                    shared.bytes_received.fetch_add(n as u64, Ordering::Relaxed);
+                    let pkt = match proto::parse_audio(&buf[..n]) {
+                        Ok(p) => p,
+                        Err(e) => {
+                            log::debug!("bad datagram from {from}: {e:#}");
+                            shared.udp_rejected.fetch_add(1, Ordering::Relaxed);
+                            continue;
+                        }
+                    };
+                    let h = pkt.header;
+                    if h.kind != TYPE_AUDIO || h.codec != CODEC_PCM16 {
+                        continue;
+                    }
+                    let ev = Event::Packet {
+                        seq: h.seq,
+                        sample_index: h.sample_index,
+                        primary: pkt.primary.to_vec(),
+                        redundant: pkt.redundant.map(<[u8]>::to_vec),
+                        arrival,
+                        from,
+                    };
+                    if !route.deliver(h.session_id, ev) {
+                        shared.udp_rejected.fetch_add(1, Ordering::Relaxed);
+                    }
+                }
+                log::info!("Wi-Fi setting changed, re-binding UDP");
+            }
+        })
+        .expect("spawn udp thread");
+}
+
+/// The PC's LAN address (the interface of the default route). Connecting a
+/// UDP socket only selects a route; nothing is sent.
+pub fn primary_ipv4() -> Option<std::net::Ipv4Addr> {
+    let s = UdpSocket::bind(("0.0.0.0", 0)).ok()?;
+    s.connect(("192.0.2.1", 9)).ok()?;
+    match s.local_addr().ok()?.ip() {
+        std::net::IpAddr::V4(ip) if !ip.is_unspecified() && !ip.is_loopback() => Some(ip),
+        _ => None,
+    }
+}
+
+/// Raise the Windows timer resolution to 1 ms while a Wi-Fi session runs, so
+/// short waits (concealment decisions) are not rounded up to ~15.6 ms.
+struct HighResTimer;
+
+impl HighResTimer {
+    fn new() -> Self {
+        #[cfg(windows)]
+        unsafe {
+            windows_sys::Win32::Media::timeBeginPeriod(1);
+        }
+        HighResTimer
+    }
+}
+
+impl Drop for HighResTimer {
+    fn drop(&mut self) {
+        #[cfg(windows)]
+        unsafe {
+            windows_sys::Win32::Media::timeEndPeriod(1);
+        }
+    }
+}
+
+pub fn fmt_ip(ip: [u8; 4]) -> String {
+    format!("{}.{}.{}.{}", ip[0], ip[1], ip[2], ip[3])
+}
+
+fn random_u32() -> u32 {
+    use std::hash::{BuildHasher, Hasher};
+    let mut h = std::collections::hash_map::RandomState::new().build_hasher();
+    h.write_u128(
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0),
+    );
+    h.finish() as u32
+}
+
+pub fn stream_config(shared: &Shared) -> StreamConfig {
+    let preset = Preset::from_u8(shared.preset.load(Ordering::Relaxed));
+    StreamConfig {
+        codec: "pcm16".into(),
+        frame_ms: 10,
+        redundancy: latency::redundancy(preset, shared.redundancy_custom.load(Ordering::Relaxed)),
+    }
+}
+
+/// Read and validate the phone's hello (the `PMC2` magic was already read).
+pub fn read_hello(stream: &mut TcpStream) -> Result<(String, u32, u16)> {
+    match proto::read_msg(stream).context("reading hello")? {
+        Msg::Hello { v, device_name, rate, channels, codecs } => {
+            if v != 2 {
+                bail!("unsupported protocol version {v}");
+            }
+            if channels != 1 {
+                bail!("unsupported channel count {channels}");
+            }
+            if !(8_000..=192_000).contains(&rate) {
+                bail!("unsupported sample rate {rate}");
+            }
+            if !codecs.iter().any(|c| c == "pcm16") {
+                bail!("no common codec (phone offers {codecs:?})");
+            }
+            Ok((device_name, rate, channels))
+        }
+        other => bail!("expected hello, got {other:?}"),
+    }
+}
+
+/// Run one v2 session until the phone disconnects or is replaced.
+/// The caller already validated the hello and owns the producer.
+pub fn run_session(
+    mut stream: TcpStream,
+    peer: SocketAddr,
+    device_name: String,
+    rate: u32,
+    shared: &Shared,
+    prod: &mut HeapProd<f32>,
+    route: &UdpRoute,
+) -> Result<()> {
+    let session_id = random_u32();
+    let (tx, rx) = mpsc::channel();
+    route.set(session_id, tx.clone());
+    let result = (|| {
+        let mut config = stream_config(shared);
+        let pc_name = std::env::var("COMPUTERNAME").unwrap_or_else(|_| "PC".into());
+        proto::write_msg(
+            &mut stream,
+            &Msg::Welcome { v: 2, pc_name, udp_port: proto::UDP_PORT, session_id, config: config.clone() },
+        )?;
+        log::info!(
+            "Wi-Fi session {session_id:08x} with {device_name:?} at {peer}: {rate} Hz, redundancy {}",
+            config.redundancy
+        );
+
+        shared.input_rate.store(rate, Ordering::Relaxed);
+        shared.transport.store(Transport::Wifi as u8, Ordering::Relaxed);
+        shared.stream_generation.fetch_add(1, Ordering::Release);
+        *shared.client.lock().unwrap() = Some(ClientInfo {
+            sample_rate: rate,
+            channels: 1,
+            transport: Transport::Wifi,
+            name: device_name.clone(),
+            addr: peer.ip().to_string(),
+        });
+
+        // Control reader: forwards messages into the session's event queue.
+        let mut reader = stream.try_clone()?;
+        reader.set_read_timeout(None)?;
+        std::thread::Builder::new()
+            .name("ctl-reader".into())
+            .spawn(move || loop {
+                match proto::read_msg(&mut reader) {
+                    Ok(m) => {
+                        if tx.send(Event::Control(m)).is_err() {
+                            return;
+                        }
+                    }
+                    Err(e) => {
+                        let _ = tx.send(Event::ControlClosed(format!("{e:#}")));
+                        return;
+                    }
+                }
+            })?;
+
+        let _timer = HighResTimer::new();
+        session_loop(&mut stream, &rx, rate, shared, prod, &mut config)
+    })();
+    route.clear(session_id);
+    let _ = stream.shutdown(std::net::Shutdown::Both);
+    *shared.client.lock().unwrap() = None;
+    shared.input_rate.store(0, Ordering::Relaxed);
+    shared.transport.store(Transport::None as u8, Ordering::Relaxed);
+    result
+}
+
+fn session_loop(
+    stream: &mut TcpStream,
+    rx: &Receiver<Event>,
+    rate: u32,
+    shared: &Shared,
+    prod: &mut HeapProd<f32>,
+    config: &mut StreamConfig,
+) -> Result<()> {
+    let start = Instant::now();
+    let mut playout = Playout::new(rate);
+    let mut pipeline = Pipeline::new(rate);
+    let mut decoded: Vec<f32> = Vec::with_capacity(1024);
+    let mut redundant: Vec<f32> = Vec::with_capacity(1024);
+    let mut out: Vec<f32> = Vec::with_capacity(8192);
+    let mut next_tick = start + TICK;
+    let mut last_control = Instant::now();
+    let mut last_peer: Option<SocketAddr> = None;
+    let frame_len = (rate / 100) as u64;
+    let per_ms = rate as f32 / 1000.0;
+    let mut emitted: u64 = 0;
+    let mut prev = (playout.stats, 0u64); // stats at the previous tick, emitted frames
+    let mut rtt_ms = 0f32;
+    // Concealment starts once the buffer has filled up to the target once.
+    let mut primed = false;
+    shared.net_jitter_ms.set(0.0);
+
+    loop {
+        let target_ms = shared.effective_target_ms.get().max(1.0);
+
+        // Sleep until the next event, the next stats tick, or just before the
+        // next output callback (the concealment decision point).
+        let now = Instant::now();
+        let mut wake = next_tick;
+        let decide_at = decision_point_us(shared);
+        if primed && playout.waiting() {
+            if let Some(at) = decide_at {
+                let wait_us = at.saturating_sub(crate::state::mono_us());
+                wake = wake.min(now + Duration::from_micros(wait_us));
+            }
+        }
+        match rx.recv_timeout(wake.saturating_duration_since(now)) {
+            Ok(Event::Packet { seq, sample_index, primary, redundant: red, arrival, from }) => {
+                if last_peer != Some(from) {
+                    log::info!("audio from {from}");
+                    last_peer = Some(from);
+                }
+                proto::pcm16_to_f32(&primary, &mut decoded);
+                let r = red.map(|b| {
+                    proto::pcm16_to_f32(&b, &mut redundant);
+                    redundant.clone()
+                });
+                playout.insert(seq, sample_index, decoded.clone(), r, arrival);
+            }
+            Ok(Event::Control(msg)) => {
+                last_control = Instant::now();
+                match msg {
+                    Msg::Pong { t_pc } => {
+                        let now_us = start.elapsed().as_micros() as u64;
+                        rtt_ms = now_us.saturating_sub(t_pc) as f32 / 1000.0;
+                        shared.rtt_ms.set(rtt_ms);
+                    }
+                    Msg::Bye => {
+                        log::info!("phone said bye");
+                        return Ok(());
+                    }
+                    other => log::debug!("ignoring control message {other:?}"),
+                }
+            }
+            Ok(Event::ControlClosed(e)) => bail!("control connection closed: {e}"),
+            Err(RecvTimeoutError::Timeout) => {}
+            Err(RecvTimeoutError::Disconnected) => bail!("event queue closed"),
+        }
+
+        playout.poll(&mut out);
+        let fill = prod.occupied_len() + out.len();
+        if !primed && fill as f32 >= target_ms * per_ms * 0.9 {
+            primed = true;
+        }
+        if primed && decide_at.is_some_and(|at| crate::state::mono_us() >= at) {
+            // The next callback is due in about DECISION_LEAD and the frame it
+            // needs is late or lost: conceal it rather than let the output
+            // underrun (an underrun re-buffers to the full target).
+            // Use the largest callback seen: a late callback pulls two
+            // periods at once (VB-Cable: 480 frames normally, up to 1056).
+            let need = (shared.callback_ms.get() * per_ms) as usize + MARGIN_SAMPLES;
+            while playout.waiting() && prod.occupied_len() + out.len() < need {
+                playout.starve(&mut out);
+            }
+        }
+        if !out.is_empty() {
+            emitted += out.len() as u64 / frame_len;
+            pipeline.push(&out, shared, prod);
+            out.clear();
+        }
+
+        let now = Instant::now();
+        if now >= next_tick {
+            next_tick += TICK;
+            if next_tick < now {
+                next_tick = now + TICK;
+            }
+            if now.duration_since(last_control) > CONTROL_TIMEOUT {
+                bail!("no control messages for {CONTROL_TIMEOUT:?}");
+            }
+            let preset = Preset::from_u8(shared.preset.load(Ordering::Relaxed));
+            let s = playout.stats;
+            let jitter = playout.jitter.percentile_ms(latency::jitter_percentile(preset));
+            shared.net_jitter_ms.set(jitter);
+            shared.net_concealed.store(s.concealed, Ordering::Relaxed);
+            shared.net_recovered.store(s.recovered, Ordering::Relaxed);
+            shared.net_late.store(s.late, Ordering::Relaxed);
+            let frames = emitted - prev.1;
+            let lost = (s.concealed - prev.0.concealed) + (s.recovered - prev.0.recovered);
+            let loss_pct = if frames > 0 { lost as f32 * 100.0 / frames as f32 } else { 0.0 };
+            shared.net_loss_pct.set(loss_pct);
+            if s.concealed > prev.0.concealed || s.late > prev.0.late {
+                log::debug!(
+                    "wifi: jitter {jitter:.1} ms, target {target_ms:.0} ms, fill {:.0} ms, +{} concealed ({} stretch), +{} recovered, +{} late",
+                    prod.occupied_len() as f32 / per_ms,
+                    s.concealed - prev.0.concealed,
+                    s.expanded - prev.0.expanded,
+                    s.recovered - prev.0.recovered,
+                    s.late - prev.0.late
+                );
+            }
+            prev = (s, emitted);
+
+            proto::write_msg(stream, &Msg::Ping { t_pc: start.elapsed().as_micros() as u64 })?;
+            proto::write_msg(
+                stream,
+                &Msg::Report {
+                    loss_pct,
+                    late: s.late,
+                    concealed: s.concealed,
+                    recovered: s.recovered,
+                    jitter_ms: jitter,
+                    target_ms,
+                    rtt_ms,
+                },
+            )?;
+            let want = stream_config(shared);
+            if want != *config {
+                log::info!("sending new stream config: {want:?}");
+                proto::write_msg(stream, &Msg::Config { config: want.clone() })?;
+                *config = want;
+            }
+        }
+    }
+}

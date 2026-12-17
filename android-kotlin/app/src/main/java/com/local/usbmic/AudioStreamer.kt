@@ -5,59 +5,108 @@ import android.os.PowerManager
 import android.os.Process
 import android.os.SystemClock
 import android.util.Log
-import java.io.DataInputStream
 import java.io.IOException
-import java.io.OutputStream
-import java.net.InetSocketAddress
-import java.net.Socket
 
 /**
- * Reads the microphone in 10 ms chunks on a high-priority thread and streams
- * raw PCM to the PC through the `adb reverse` tunnel (127.0.0.1:5000).
- * Reconnects 1 s after any failure. The mic keeps running while
- * disconnected so the level meter stays live.
+ * Reads the microphone in 10 ms chunks on a high-priority thread and sends
+ * them to the PC over the selected connection: USB (`adb reverse` tunnel,
+ * protocol v1) or Wi-Fi (protocol v2).
+ *
+ * Connecting happens on a separate thread so an unreachable PC never stalls
+ * the capture loop; the mic keeps running while disconnected so the level
+ * meter stays live. Any failure reconnects after a second.
  */
 class AudioStreamer(private val context: Context) {
     @Volatile private var running = false
-    @Volatile private var socket: Socket? = null
+    @Volatile private var link: PcLink? = null
+    /** Set by the connector when a new link is up; the audio thread then drops queued audio. */
+    @Volatile private var freshLink = false
     private var thread: Thread? = null
+    private var connector: Thread? = null
 
     fun start() {
         if (running) return
         running = true
         thread = Thread(::run, "usbmic-audio").apply { start() }
+        connector = Thread(::connectLoop, "usbmic-connect").apply { start() }
     }
 
     fun stop() {
         running = false
-        runCatching { socket?.close() } // unblock a pending write
+        connector?.interrupt()
+        link?.close() // unblocks a pending write
         thread?.join(2000)
+        connector?.join(2000)
         thread = null
+        connector = null
+        link = null
+        UsbMicState.netReport.value = null
+        UsbMicState.link.value = Link.STOPPED
+    }
+
+    /** Keeps [link] connected to the PC with the current settings. */
+    private fun connectLoop() {
+        var params: Pair<Connection, String>? = null
+        while (running) {
+            val want = UsbMicState.connection.value to UsbMicState.pcHost.value.trim()
+            val current = link
+            if (current != null && current.alive && want == params) {
+                if (!sleep(200)) break
+                continue
+            }
+            if (current != null) {
+                current.close()
+                link = null
+                if (!current.alive && want == params) Log.i(TAG, "PC connection lost")
+            }
+            if (UsbMicState.link.value != Link.MIC_ERROR) UsbMicState.link.value = Link.CONNECTING
+            params = want
+            try {
+                val l = when (want.first) {
+                    Connection.USB -> UsbLink.connect(SAMPLE_RATE)
+                    Connection.WIFI -> WifiLink.connect(context, want.second, SAMPLE_RATE, WifiLink.deviceName())
+                }
+                if (!running) {
+                    l.close()
+                    break
+                }
+                freshLink = true
+                link = l
+                UsbMicState.errorMessage.value = null
+                if (UsbMicState.link.value != Link.MIC_ERROR) UsbMicState.link.value = Link.STREAMING
+                Log.i(TAG, "connected to PC: ${l.description}")
+            } catch (e: IOException) {
+                if (UsbMicState.link.value != Link.MIC_ERROR) {
+                    UsbMicState.link.value = Link.NO_PC
+                    // Wi-Fi errors are worth showing (wrong address, firewall);
+                    // USB "connection refused" just means no tunnel yet.
+                    UsbMicState.errorMessage.value =
+                        if (want.first == Connection.WIFI) e.message ?: e.toString() else null
+                }
+                if (!sleep(RETRY_MS)) break
+            }
+        }
+    }
+
+    private fun sleep(ms: Long): Boolean = try {
+        Thread.sleep(ms)
+        true
+    } catch (_: InterruptedException) {
+        false
     }
 
     private fun run() {
         Process.setThreadPriority(Process.THREAD_PRIORITY_URGENT_AUDIO)
         val frames = SAMPLE_RATE / 100 // 10 ms
         val pcm = ShortArray(frames)
-        val bytes = ByteArray(frames * 2)
         var capture: Capture? = null
         var captureSource: SourceMode? = null
-        var out: OutputStream? = null
-        var nextConnectAt = 0L
         var levelPeak = 0f
         var lastLevelAt = 0L
         var sent = 0L
         var stats: StreamStats? = null
         var lastPosAt = 0L
         val power = context.getSystemService(Context.POWER_SERVICE) as PowerManager
-
-        fun disconnect(link: Link) {
-            runCatching { socket?.close() }
-            socket = null
-            out = null
-            UsbMicState.link.value = link
-            nextConnectAt = SystemClock.elapsedRealtime() + RETRY_MS
-        }
 
         try {
             while (running) {
@@ -71,34 +120,25 @@ class AudioStreamer(private val context: Context) {
                         captureSource = wantSource
                         stats = StreamStats(c.bufferFrames)
                         Log.i(TAG, "recording: ${c.description}")
-                        UsbMicState.errorMessage.value = null
                         if (UsbMicState.link.value == Link.MIC_ERROR) {
-                            UsbMicState.link.value = Link.CONNECTING
+                            UsbMicState.errorMessage.value = null
+                            UsbMicState.link.value = if (link?.alive == true) Link.STREAMING else Link.CONNECTING
                         }
                     } catch (e: Exception) {
                         Log.e(TAG, "cannot open mic", e)
                         UsbMicState.errorMessage.value = e.message ?: e.toString()
-                        disconnect(Link.MIC_ERROR)
+                        UsbMicState.link.value = Link.MIC_ERROR
                         SystemClock.sleep(RETRY_MS)
                         continue
                     }
                 }
                 val cap = capture
 
-                if (socket == null && SystemClock.elapsedRealtime() >= nextConnectAt) {
-                    UsbMicState.link.value = Link.CONNECTING
-                    try {
-                        val s = connect()
-                        socket = s
-                        out = s.getOutputStream()
-                        // Drop audio that piled up while we were connecting so
-                        // it does not become extra latency on the PC side.
-                        cap.discardBuffered()
-                        UsbMicState.link.value = Link.STREAMING
-                        Log.i(TAG, "connected to PC")
-                    } catch (e: IOException) {
-                        disconnect(Link.NO_PC)
-                    }
+                if (freshLink) {
+                    // Drop audio that piled up while we were connecting so it
+                    // does not become extra latency on the PC side.
+                    freshLink = false
+                    cap.discardBuffered()
                 }
 
                 val n = cap.read(pcm, frames)
@@ -121,7 +161,8 @@ class AudioStreamer(private val context: Context) {
                     st.maybeReport(now)?.let { r ->
                         val screen = if (power.isInteractive) "on" else "OFF"
                         val xr = (cap as? AAudioCapture)?.let { ", xruns=${it.xRuns()}" } ?: ""
-                        Log.i(TAG, "stats screen=$screen $r$xr")
+                        val via = link?.takeIf { it.alive }?.description ?: "none"
+                        Log.i(TAG, "stats screen=$screen link=$via $r$xr")
                     }
                 }
 
@@ -134,51 +175,23 @@ class AudioStreamer(private val context: Context) {
                     lastLevelAt = now
                 }
 
-                val o = out ?: continue
-                if (UsbMicState.muted.value) pcm.fill(0, 0, n)
-                Protocol.pcmToLe(pcm, n, bytes)
+                val l = link ?: continue
+                if (!l.alive) continue
                 try {
                     val t0 = SystemClock.elapsedRealtime()
-                    o.write(bytes, 0, n * 2)
+                    l.send(pcm, n, UsbMicState.muted.value)
                     stats?.onWrite(SystemClock.elapsedRealtime() - t0)
                     sent += n * 2
                 } catch (e: IOException) {
-                    Log.i(TAG, "PC connection lost: ${e.message}")
-                    disconnect(Link.NO_PC)
+                    Log.i(TAG, "send failed: ${e.message}")
+                    // The connector notices !alive and reconnects.
                 }
             }
         } finally {
-            runCatching { socket?.close() }
-            socket = null
             capture?.close()
             UsbMicState.level.value = 0f
+            UsbMicState.netReport.value = null
             UsbMicState.link.value = Link.STOPPED
-        }
-    }
-
-    /** Opens the TCP link and performs the protocol v1 handshake. */
-    private fun connect(): Socket {
-        val s = Socket()
-        try {
-            s.tcpNoDelay = true
-            s.connect(InetSocketAddress("127.0.0.1", Protocol.PORT), CONNECT_TIMEOUT_MS)
-            // adb reverse accepts the connection even if nothing listens on
-            // the PC, so only the PMOK reply proves the PC app is there.
-            s.soTimeout = ACK_TIMEOUT_MS
-            s.getOutputStream().apply {
-                write(Protocol.hello(SAMPLE_RATE))
-                flush()
-            }
-            val ack = ByteArray(4)
-            DataInputStream(s.getInputStream()).readFully(ack)
-            if (!ack.contentEquals(Protocol.ACK_OK)) {
-                throw IOException("PC rejected stream: ${String(ack, Charsets.US_ASCII)}")
-            }
-            s.soTimeout = 0
-            return s
-        } catch (e: IOException) {
-            runCatching { s.close() }
-            throw e
         }
     }
 
@@ -186,7 +199,5 @@ class AudioStreamer(private val context: Context) {
         const val SAMPLE_RATE = 48_000
         private const val TAG = "UsbMic"
         private const val RETRY_MS = 1000L
-        private const val CONNECT_TIMEOUT_MS = 1000
-        private const val ACK_TIMEOUT_MS = 2000
     }
 }

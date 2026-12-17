@@ -1,6 +1,6 @@
 # Wi-Fi Desteği: Tasarım ve Uygulama Planı
 
-> Durum: **Plan onaylandı** (henüz uygulanmadı). Hedef sürüm: protokol v2, masaüstü 0.3, Android 0.3.
+> Durum: **Faz 0 ve Faz 1 uygulandı** (bkz. §14). Faz 2-6 bekliyor. Hedef sürüm: protokol v2, masaüstü 0.3, Android 0.3.
 > Kararlar: gecikme ön ayarları seçilebilir (§6.5), QR eşleştirme ilk sürümde var (§4.4),
 > ham PCM Wi-Fi'da seçenek olarak kalıyor (§7).
 > Bu belge USB sürümünün (protokol v1, `docs/PROTOCOL.md`) üzerine kurulur; mevcut
@@ -414,3 +414,50 @@ Her faz kendi başına çalışır durumda biter, test edilir ve push'lanır.
 1. **Gecikme:** Seçilebilir ön ayarlar — Düşük gecikme / Dengeli (varsayılan) / Kararlı / Özel (§6.5).
 2. **QR eşleştirme:** İlk sürümde var (Faz 4); USB ile otomatik eşleştirme de var.
 3. **Ham PCM:** Wi-Fi'da seçenek olarak kalır; varsayılan kodek Wi-Fi'da Opus, USB'de PCM (§7).
+
+## 14. Uygulama durumu
+
+### Faz 0 ve Faz 1 (tamamlandı, gerçek telefonla Wi-Fi testi bekliyor)
+
+- PC: `proto.rs`, `net.rs`, `playout.rs`, `latency.rs`, `pipeline.rs`; TCP 5000 v1/v2 ayrımı,
+  UDP 5001, "Allow Wi-Fi connections" (varsayılan kapalı; kapalıyken yalnızca 127.0.0.1 dinlenir),
+  gecikme ön ayarları, Wi-Fi tanılama satırları.
+- Telefon: Bağlantı seçimi (USB / Wi-Fi) + PC adresi alanı, `WifiLink` (kontrol + UDP),
+  DSCP EF, Wi-Fi ağına bağlı soketler, `WIFI_MODE_FULL_LOW_LATENCY` kilidi, `ACCESS_LOCAL_NETWORK`
+  (Android 17+), PC raporunun ekranda gösterimi. Bağlantı ayrı thread'de kurulur.
+- Araçlar: `tools/wifi_sender.py` (kayıp, patlama kaybı, jitter, takılma, kopya, saat kayması),
+  `tools/analyze_wav.py --tone`.
+- Wi-Fi'da ilk sürüm henüz kriptosuz (Faz 4). Bu yüzden ağ dinleme isteğe bağlı ve v1 yalnızca
+  127.0.0.1'den kabul ediliyor.
+
+### Plandan sapmalar (ölçümlere dayanarak)
+
+1. **Gizleme kararı zamanlayıcıyla değil, çıkış callback'ine göre veriliyor.** Sabit bekleme
+   süresi (§6.1) jitter'da gereksiz gizleme yaptı. Ring doluluğuna bakmak da yanlış alarm verdi
+   (doluluk her callback'te ~22 ms testere dişi çiziyor). Son hâli: ses thread'i son callback
+   zamanını ve periyodunu yayınlıyor; oturum bir sonraki callback'ten ~2 ms önce uyanıp, o
+   callback'in ihtiyacı karşılanmayacaksa gizliyor. Oturum boyunca Windows zamanlayıcı
+   çözünürlüğü 1 ms'ye çekiliyor (`timeBeginPeriod`).
+2. **Takılmada "esnetme".** Eksik paketten sonra yeni paket gelmemişse (takılma), gizleme
+   eklenip pakete beklemeye devam ediliyor; gelen paketler çalınıyor ve tampon takılma kadar
+   büyüyor. Hedef yükseldiğinde tamponun gerçekten büyümesinin tek hızlı yolu bu
+   (±%0.5 sürüklenme düzeltmesi 100 ms'yi ~20 sn'de doldururdu).
+3. **Hedef yüzdeliği ön ayara bağlı:** Düşük gecikme p95, Dengeli/Özel p99, Kararlı maksimum.
+   Nadir takılmalar p95'in altında kalıyordu.
+4. **Wi-Fi tabanı:** hedef en az "en büyük çıkış callback'i + 20 ms". VB-Cable geç kalan
+   callback'te 1056 örnek (22 ms) çekiyor, yani bu PC'de taban ~42 ms. "Düşük gecikme" bu
+   yüzden burada Dengeli ile aynı yerden başlıyor.
+5. **USB ön ayarları 15 / 30 / 60 ms** (plandaki 10 / 20 / 30 yerine); 30 ms USB'de ölçülmüş
+   güvenli değer.
+
+### Loopback ölçümleri (`wifi_sender.py` -> PC, CABLE Output kaydı, `analyze_wav.py --tone`)
+
+| Senaryo | Ön ayar | Etkilenen 10 ms blok | En uzun |
+|---|---|---|---|
+| Temiz | Dengeli | %0.05-0.3 | 10-40 ms |
+| %2 rastgele kayıp | Dengeli | %2.4 (kaybın kendisi) | 40 ms |
+| %2 rastgele kayıp | Kararlı (redundancy) | %0.26 (46 kaybın 45'i kurtarıldı) | 40 ms |
+| 0-40 ms jitter | Dengeli | %0.2-0.3, 0 gizleme | 40 ms |
+| %2.5 patlama kaybı + 5 sn'de bir 150 ms takılma | Dengeli | %3.7 (ilk sürüm %16) | 130 ms |
+| aynı | Kararlı | %2.5 | 100 ms |
+| USB v1 regresyon (300 ppm sürüklenme) | - | %0.09 | 10 ms |

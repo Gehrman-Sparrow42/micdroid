@@ -2,8 +2,17 @@
 //! audio callback. Hot-path values are atomics; rarely-changing strings sit
 //! behind a mutex that is never touched from the audio callback.
 
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, Ordering};
 use std::sync::Mutex;
+
+use crate::latency::Transport;
+
+/// Monotonic microseconds since the process started (shared time base for
+/// the audio callback and the network threads).
+pub fn mono_us() -> u64 {
+    static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    START.get_or_init(std::time::Instant::now).elapsed().as_micros() as u64
+}
 
 /// f32 stored in an AtomicU32.
 #[derive(Default)]
@@ -43,10 +52,14 @@ pub enum AdbStatus {
     Error(String),
 }
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug)]
 pub struct ClientInfo {
     pub sample_rate: u32,
     pub channels: u16,
+    pub transport: Transport,
+    /// Device name sent by the phone ("USB" for protocol v1).
+    pub name: String,
+    pub addr: String,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -65,7 +78,14 @@ pub struct Shared {
     // --- controls (UI -> workers)
     pub gain: AtomicF32, // linear
     pub muted: AtomicBool,
+    /// Custom-preset minimum buffer (ms).
     pub target_ms: AtomicF32,
+    /// `latency::Preset` as u8.
+    pub preset: AtomicU8,
+    /// Redundancy for the Custom preset.
+    pub redundancy_custom: AtomicBool,
+    /// Listen on all interfaces (Wi-Fi) instead of loopback only.
+    pub wifi_enabled: AtomicBool,
     pub gate_enabled: AtomicBool,
     pub gate_threshold: AtomicF32, // linear
     pub limiter_enabled: AtomicBool,
@@ -88,6 +108,30 @@ pub struct Shared {
     /// Jitter target actually in use (user target or larger).
     pub effective_target_ms: AtomicF32,
     pub ratio_ppm: AtomicF32,
+    /// Largest output callback seen (ms of audio pulled at once).
+    pub callback_ms: AtomicF32,
+    /// When the last output callback ran (`mono_us`) and its average period
+    /// (us). The Wi-Fi session uses these to decide concealment right before
+    /// the next callback.
+    pub cb_last_us: AtomicU64,
+    pub cb_period_us: AtomicF32,
+    /// Debug: callback size range (frames) and longest interval (us) since
+    /// the last 5 s log line.
+    pub cb_frames_min: AtomicU32,
+    pub cb_frames_max: AtomicU32,
+    pub cb_gap_max_us: AtomicU64,
+    /// `latency::Transport` of the connected stream, as u8.
+    pub transport: AtomicU8,
+    /// Wi-Fi: 95th percentile packet delay variation (ms).
+    pub net_jitter_ms: AtomicF32,
+    /// Wi-Fi: frames lost on the network in the last second (%), before recovery.
+    pub net_loss_pct: AtomicF32,
+    pub net_concealed: AtomicU64,
+    pub net_recovered: AtomicU64,
+    pub net_late: AtomicU64,
+    pub rtt_ms: AtomicF32,
+    /// Datagrams that were malformed or for no active session.
+    pub udp_rejected: AtomicU64,
     pub underruns: AtomicU64,
     /// Samples dropped because the ring buffer was full.
     pub overflow_drops: AtomicU64,
@@ -103,6 +147,9 @@ pub struct Shared {
     pub adb: Mutex<AdbStatus>,
     pub output: Mutex<OutputStatus>,
     pub server_error: Mutex<Option<String>>,
+    pub udp_error: Mutex<Option<String>>,
+    /// Address the TCP listener is bound to, for the UI.
+    pub listen_addr: Mutex<String>,
 }
 
 impl Shared {
@@ -112,6 +159,9 @@ impl Shared {
             gain: AtomicF32::new(1.0),
             muted: AtomicBool::new(false),
             target_ms: AtomicF32::new(30.0),
+            preset: AtomicU8::new(0),
+            redundancy_custom: AtomicBool::new(false),
+            wifi_enabled: AtomicBool::new(false),
             gate_enabled: AtomicBool::new(false),
             gate_threshold: AtomicF32::new(0.0),
             limiter_enabled: AtomicBool::new(false),
@@ -126,6 +176,20 @@ impl Shared {
             arrival_gap_ms: AtomicF32::new(0.0),
             effective_target_ms: AtomicF32::new(0.0),
             ratio_ppm: AtomicF32::new(0.0),
+            callback_ms: AtomicF32::new(0.0),
+            cb_last_us: AtomicU64::new(0),
+            cb_period_us: AtomicF32::new(0.0),
+            cb_frames_min: AtomicU32::new(u32::MAX),
+            cb_frames_max: AtomicU32::new(0),
+            cb_gap_max_us: AtomicU64::new(0),
+            transport: AtomicU8::new(0),
+            net_jitter_ms: AtomicF32::new(0.0),
+            net_loss_pct: AtomicF32::new(0.0),
+            net_concealed: AtomicU64::new(0),
+            net_recovered: AtomicU64::new(0),
+            net_late: AtomicU64::new(0),
+            rtt_ms: AtomicF32::new(0.0),
+            udp_rejected: AtomicU64::new(0),
             underruns: AtomicU64::new(0),
             overflow_drops: AtomicU64::new(0),
             overfill_skips: AtomicU64::new(0),
@@ -136,6 +200,8 @@ impl Shared {
             adb: Mutex::new(AdbStatus::Starting),
             output: Mutex::new(OutputStatus::Closed),
             server_error: Mutex::new(None),
+            udp_error: Mutex::new(None),
+            listen_addr: Mutex::new(String::new()),
         }
     }
 }

@@ -1,6 +1,7 @@
 # USB Mic
 
-Use your Android phone as a low-latency microphone for Windows over a USB cable.
+Use your Android phone as a low-latency microphone for Windows, over a USB cable
+or (experimental) Wi-Fi.
 
 USB Mic streams uncompressed audio from the phone to a small tray app on the PC,
 which plays it into a virtual audio device. Any program that accepts a microphone
@@ -52,6 +53,12 @@ no ads, no time limits, no account, and no network connection involved.
     look-ahead. The output never exceeds the ceiling.
 - **Light on resources.** The window has an FPS cap (10, 15, 30, or 60; default
   30) and is not rendered at all while minimized or hidden in the tray.
+
+- **Wi-Fi mode (experimental).** Audio over UDP with packet re-ordering, loss
+  concealment, optional redundant packets, and a buffer that adapts to the
+  measured network jitter. Off by default on the PC; not encrypted yet, so use
+  it on a trusted network only. See [Wi-Fi](#wi-fi-experimental).
+- **Latency presets.** Low latency, Balanced, Stable, or Custom.
 
 ## Requirements
 
@@ -105,6 +112,25 @@ There are no prebuilt binaries yet, so both apps are built from source (see
 
 You can lock the phone; streaming continues.
 
+## Wi-Fi (experimental)
+
+1. In the PC window, turn on **Allow Wi-Fi connections**. The window then shows
+   the PC address to use.
+2. On the phone, choose **Wi-Fi** under Connection, enter that address, and
+   press **Start**.
+3. If the phone cannot connect, the Windows network profile is probably
+   "Public". Set it to "Private" or allow USB Mic in Windows Firewall
+   (TCP 5000, UDP 5001).
+
+The PC wired to the router gives the best results; a 5 GHz network is better
+than 2.4 GHz. The **Stable** preset sends every frame twice and uses a larger
+buffer for busy networks. The phone shows packet loss, jitter, buffer size, and
+round-trip time while streaming.
+
+Version 1 of Wi-Fi mode has no authentication or encryption: anyone on the same
+network could send audio to the PC while the option is on. Pairing and
+encryption are planned (see [docs/WIFI_PLAN.md](docs/WIFI_PLAN.md)).
+
 ## Configuration
 
 Open the window from the tray icon. Settings are saved automatically.
@@ -113,7 +139,8 @@ Open the window from the tray icon. Settings are saved automatically.
 |---|---|---|
 | Output device | Auto | Uses "CABLE Input" if present, otherwise the system default |
 | Gain | 0 dB | Applied before the gate and limiter |
-| Jitter buffer target | 30 ms | Lower means less latency; raise it if you hear dropouts. Raised automatically while packets arrive in bursts |
+| Latency | Balanced | Low latency / Balanced / Stable / Custom. Sets the buffer range (USB: 15 / 30 / 60 ms minimum); the buffer grows automatically with measured jitter |
+| Allow Wi-Fi connections | Off | Listen on the local network (TCP 5000, UDP 5001) |
 | Noise gate | Off | Threshold in dBFS |
 | Hard limiter | Off | Boost, ceiling, and release |
 | FPS limit | 30 | Window redraw cap |
@@ -191,8 +218,12 @@ adb shell am start -n com.local.usbmic/.MainActivity --es source RAW --ez start 
 adb shell cmd power sleep
 adb logcat -s UsbMic:*
 
+# Fake Wi-Fi phone (protocol v2) with a simulated bad network
+python tools/wifi_sender.py --seconds 30 --loss 2 --jitter 40 --spike-ms 150
+
 # Per-second dropout and click report for a recording of CABLE Output (needs numpy)
 python tools/analyze_wav.py recording.wav
+python tools/analyze_wav.py recording.wav --tone   # summary for a test tone
 ```
 
 ## Project layout
@@ -202,19 +233,25 @@ desktop-rust/               Windows receiver
   src/main.rs               entry point, single-instance guard
   src/controller.rs         starts and supervises the worker threads
   src/adb.rs                finds adb, watches for devices, maintains the tunnel
-  src/server.rs             TCP listener, handshake, PCM decoding
+  src/server.rs             TCP listener, USB protocol (v1)
+  src/net.rs                Wi-Fi sessions (v2): control, UDP receiver
+  src/playout.rs            packet re-ordering, recovery, concealment, jitter
+  src/latency.rs            latency presets and buffer targets
+  src/proto.rs              v2 wire format
+  src/pipeline.rs           gain, gate, limiter, metering
   src/resample.rs           drift-correcting resampler, adaptive buffer target
   src/audio.rs              output device selection and audio callback (cpal)
   src/dsp.rs                noise gate and look-ahead limiter
   src/ui.rs, src/tray.rs    egui window and tray icon
 android-kotlin/             Android app
-  .../AudioStreamer.kt      capture loop, TCP connection, reconnects
+  .../AudioStreamer.kt      capture loop, connection thread, reconnects
+  .../PcLink.kt             USB (v1) and Wi-Fi (v2) links
   .../Capture.kt            AAudio and AudioRecord capture back ends
   .../MicForegroundService.kt
   .../MainActivity.kt       Compose UI
   src/main/cpp/             AAudio JNI wrapper
 docs/
-  PROTOCOL.md               wire protocol (v1)
+  PROTOCOL.md               wire protocols (v1 USB, v2 Wi-Fi)
   WIFI_PLAN.md              Wi-Fi design and implementation plan (Turkish)
   PLAN.md                   original design notes (Turkish)
 tools/                      install script, fake phone, WAV analyzer
@@ -230,9 +267,9 @@ reply lets the phone tell a running PC app apart from an idle tunnel. See
 
 ## Roadmap
 
-Wi-Fi support is planned as protocol v2: UDP audio with Opus and packet loss
-concealment, encryption, QR code pairing, automatic discovery, and selectable
-latency presets. Raw PCM stays available as an option. See
+Wi-Fi phase 1 (UDP, raw PCM, latency presets) is in. Next: Opus with FEC,
+encryption and pairing (QR code), automatic discovery, and automatic switching
+between USB and Wi-Fi. Raw PCM stays available as an option. See
 [docs/WIFI_PLAN.md](docs/WIFI_PLAN.md).
 
 ## License

@@ -34,6 +34,7 @@ import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.SegmentedButton
 import androidx.compose.material3.SegmentedButtonDefaults
 import androidx.compose.material3.SingleChoiceSegmentedButtonRow
@@ -58,6 +59,8 @@ import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -102,11 +105,23 @@ class MainActivity : ComponentActivity() {
     /**
      * Optional extras, handy from a PC shortcut or adb:
      *   adb shell am start -n com.local.usbmic/.MainActivity --es source VOICE --ez start true
-     * `source` = VOICE | MIC | RAW, `start` = true to start streaming (only
-     * if the microphone permission was already granted).
+     *   adb shell am start -n com.local.usbmic/.MainActivity --es connection WIFI --es host 192.168.1.20
+     * `source` = VOICE | MIC | RAW, `connection` = USB | WIFI, `host` = PC
+     * address for Wi-Fi, `start` = true to start streaming (only if the
+     * microphone permission was already granted).
      */
     private fun handleIntent(intent: Intent?) {
         intent ?: return
+        intent.getStringExtra(EXTRA_CONNECTION)?.let { name ->
+            Connection.entries.firstOrNull { it.name.equals(name, ignoreCase = true) }?.let {
+                UsbMicState.connection.value = it
+                UsbMicState.save(this)
+            }
+        }
+        intent.getStringExtra(EXTRA_HOST)?.let {
+            UsbMicState.pcHost.value = it.trim()
+            UsbMicState.save(this)
+        }
         intent.getStringExtra(EXTRA_SOURCE)?.let { name ->
             SourceMode.entries.firstOrNull { it.name.equals(name, ignoreCase = true) }?.let {
                 UsbMicState.source.value = it
@@ -124,6 +139,11 @@ class MainActivity : ComponentActivity() {
     companion object {
         const val EXTRA_SOURCE = "source"
         const val EXTRA_START = "start"
+        const val EXTRA_CONNECTION = "connection"
+        const val EXTRA_HOST = "host"
+
+        /** Android 17 (API 37) runtime permission for LAN access. */
+        const val PERMISSION_LOCAL_NETWORK = "android.permission.ACCESS_LOCAL_NETWORK"
     }
 }
 
@@ -153,7 +173,11 @@ private fun UsbMicScreen() {
     val muted by UsbMicState.muted.collectAsStateWithLifecycle()
     val source by UsbMicState.source.collectAsStateWithLifecycle()
     val error by UsbMicState.errorMessage.collectAsStateWithLifecycle()
+    val connection by UsbMicState.connection.collectAsStateWithLifecycle()
+    val pcHost by UsbMicState.pcHost.collectAsStateWithLifecycle()
+    val report by UsbMicState.netReport.collectAsStateWithLifecycle()
     val running = link != Link.STOPPED
+    var localNetworkDenied by remember { mutableStateOf(false) }
 
     var permissionDenied by remember { mutableStateOf(false) }
     var batteryOptimized by remember { mutableStateOf(false) }
@@ -166,6 +190,7 @@ private fun UsbMicScreen() {
     val permLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.RequestMultiplePermissions(),
     ) { result ->
+        localNetworkDenied = result[MainActivity.PERMISSION_LOCAL_NETWORK] == false
         if (result[Manifest.permission.RECORD_AUDIO] == true) {
             permissionDenied = false
             MicForegroundService.start(ctx)
@@ -182,6 +207,9 @@ private fun UsbMicScreen() {
         val needed = buildList {
             add(Manifest.permission.RECORD_AUDIO)
             if (Build.VERSION.SDK_INT >= 33) add(Manifest.permission.POST_NOTIFICATIONS)
+            if (Build.VERSION.SDK_INT >= 37 && UsbMicState.connection.value == Connection.WIFI) {
+                add(MainActivity.PERMISSION_LOCAL_NETWORK)
+            }
         }.filter { ContextCompat.checkSelfPermission(ctx, it) != PackageManager.PERMISSION_GRANTED }
         if (needed.isEmpty()) MicForegroundService.start(ctx) else permLauncher.launch(needed.toTypedArray())
     }
@@ -198,7 +226,7 @@ private fun UsbMicScreen() {
         ) {
             Text(stringResource(R.string.app_name), fontSize = 28.sp, fontWeight = FontWeight.SemiBold)
 
-            StatusCard(link, error)
+            StatusCard(link, error, connection, report)
 
             Button(
                 onClick = ::onStartStop,
@@ -219,6 +247,9 @@ private fun UsbMicScreen() {
             if (permissionDenied) {
                 Text(stringResource(R.string.permission_denied), color = MaterialTheme.colorScheme.error)
             }
+            if (localNetworkDenied && connection == Connection.WIFI) {
+                Text(stringResource(R.string.local_network_denied), color = MaterialTheme.colorScheme.error)
+            }
 
             LevelMeter(level = if (running) level else 0f, muted = muted)
 
@@ -232,6 +263,43 @@ private fun UsbMicScreen() {
                     UsbMicState.muted.value = it
                     UsbMicState.save(ctx)
                 })
+            }
+
+            Column(modifier = Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text(stringResource(R.string.connection_title), fontSize = 18.sp)
+                val modes = Connection.entries
+                SingleChoiceSegmentedButtonRow(modifier = Modifier.fillMaxWidth()) {
+                    modes.forEachIndexed { i, mode ->
+                        SegmentedButton(
+                            selected = connection == mode,
+                            onClick = {
+                                UsbMicState.connection.value = mode
+                                UsbMicState.save(ctx)
+                            },
+                            shape = SegmentedButtonDefaults.itemShape(i, modes.size),
+                        ) {
+                            Text(
+                                stringResource(
+                                    if (mode == Connection.USB) R.string.connection_usb else R.string.connection_wifi,
+                                ),
+                            )
+                        }
+                    }
+                }
+                if (connection == Connection.WIFI) {
+                    OutlinedTextField(
+                        value = pcHost,
+                        onValueChange = {
+                            UsbMicState.pcHost.value = it.trim()
+                            UsbMicState.save(ctx)
+                        },
+                        label = { Text(stringResource(R.string.pc_address)) },
+                        supportingText = { Text(stringResource(R.string.pc_address_hint)) },
+                        singleLine = true,
+                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Uri),
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                }
             }
 
             Column(modifier = Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -275,7 +343,7 @@ private fun UsbMicScreen() {
 }
 
 @Composable
-private fun StatusCard(link: Link, error: String?) {
+private fun StatusCard(link: Link, error: String?, connection: Connection, report: NetReport?) {
     val color = when (link) {
         Link.STREAMING -> GREEN
         Link.CONNECTING, Link.NO_PC -> AMBER
@@ -292,14 +360,26 @@ private fun StatusCard(link: Link, error: String?) {
                     fontSize = 18.sp, fontWeight = FontWeight.Medium,
                 )
             }
+            val wifi = connection == Connection.WIFI
             val hint = when (link) {
-                Link.NO_PC, Link.CONNECTING -> stringResource(R.string.hint_no_pc)
+                Link.NO_PC, Link.CONNECTING ->
+                    stringResource(if (wifi) R.string.hint_no_pc_wifi else R.string.hint_no_pc)
                 Link.MIC_ERROR -> error ?: ""
                 Link.STREAMING -> stringResource(R.string.hint_streaming)
-                Link.STOPPED -> stringResource(R.string.hint_stopped)
+                Link.STOPPED -> stringResource(if (wifi) R.string.hint_stopped_wifi else R.string.hint_stopped)
             }
             if (hint.isNotEmpty()) {
                 Text(hint, fontSize = 13.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            }
+            if (wifi && link == Link.NO_PC && !error.isNullOrEmpty()) {
+                Text(error, fontSize = 13.sp, color = MaterialTheme.colorScheme.error)
+            }
+            if (wifi && link == Link.STREAMING && report != null) {
+                Text(
+                    stringResource(R.string.net_stats, report.lossPct, report.jitterMs, report.targetMs, report.rttMs),
+                    fontSize = 13.sp,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
             }
         }
     }

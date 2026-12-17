@@ -8,6 +8,7 @@ import android.app.Service
 import android.content.Context
 import android.content.Intent
 import android.content.pm.ServiceInfo
+import android.net.wifi.WifiManager
 import android.os.Build
 import android.os.IBinder
 import android.os.PowerManager
@@ -27,6 +28,7 @@ import kotlinx.coroutines.launch
 class MicForegroundService : Service() {
     private var streamer: AudioStreamer? = null
     private var wakeLock: PowerManager.WakeLock? = null
+    private var wifiLock: WifiManager.WifiLock? = null
     private val scope = MainScope()
 
     override fun onBind(intent: Intent?): IBinder? = null
@@ -62,6 +64,11 @@ class MicForegroundService : Service() {
             .newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "UsbMic::stream")
             .apply { setReferenceCounted(false); acquire(WAKELOCK_TIMEOUT_MS) }
         streamer = AudioStreamer(applicationContext).also { it.start() }
+        scope.launch {
+            // Keep the Wi-Fi radio out of power save while streaming over
+            // Wi-Fi; otherwise packets leave in bursts with the screen off.
+            UsbMicState.connection.collect { setWifiLock(it == Connection.WIFI) }
+        }
         UsbMicState.setWantStreaming(this, true)
 
         scope.launch {
@@ -78,11 +85,29 @@ class MicForegroundService : Service() {
         return START_NOT_STICKY
     }
 
+    private fun setWifiLock(on: Boolean) {
+        if (on && wifiLock == null) {
+            @Suppress("DEPRECATION") // HIGH_PERF is the pre-Android 10 fallback
+            val mode = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                WifiManager.WIFI_MODE_FULL_LOW_LATENCY
+            } else {
+                WifiManager.WIFI_MODE_FULL_HIGH_PERF
+            }
+            wifiLock = getSystemService(WifiManager::class.java)
+                ?.createWifiLock(mode, "UsbMic::wifi")
+                ?.apply { setReferenceCounted(false); acquire() }
+        } else if (!on) {
+            wifiLock?.let { if (it.isHeld) it.release() }
+            wifiLock = null
+        }
+    }
+
     private fun stopEverything() {
         streamer?.stop()
         streamer = null
         wakeLock?.let { if (it.isHeld) it.release() }
         wakeLock = null
+        setWifiLock(false)
         ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE)
         stopSelf()
     }
@@ -91,6 +116,7 @@ class MicForegroundService : Service() {
         scope.cancel()
         streamer?.stop()
         streamer = null
+        setWifiLock(false)
         wakeLock?.let { if (it.isHeld) it.release() }
         super.onDestroy()
     }
