@@ -27,6 +27,9 @@ const TICK: Duration = Duration::from_secs(1);
 /// How long before the next output callback the concealment decision is made.
 const DECISION_LEAD_US: u64 = 2_000;
 const MARGIN_SAMPLES: usize = 48;
+/// Reported jitter may fall by this much per second (target = 1.2 x jitter,
+/// so the target falls ~4 ms/s, within the 0.5 % drift correction).
+const JITTER_FALL_PER_TICK_MS: f32 = 3.0;
 
 /// Time (`mono_us`) just before the next output callback, or None while
 /// the output is not running.
@@ -404,7 +407,11 @@ fn session_loop(
             }
             let preset = Preset::from_u8(shared.preset.load(Ordering::Relaxed));
             let s = playout.stats;
-            let jitter = playout.jitter.percentile_ms(latency::jitter_percentile(preset));
+            // Rise at once, fall slowly: the buffer can only shrink as fast
+            // as the drift correction drains it (~5 ms/s). A sudden drop
+            // would trip the overfill limit and cause an audible skip.
+            let measured = playout.jitter.percentile_ms(latency::jitter_percentile(preset));
+            let jitter = measured.max(shared.net_jitter_ms.get() - JITTER_FALL_PER_TICK_MS);
             shared.net_jitter_ms.set(jitter);
             shared.net_concealed.store(s.concealed, Ordering::Relaxed);
             shared.net_recovered.store(s.recovered, Ordering::Relaxed);

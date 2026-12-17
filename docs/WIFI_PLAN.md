@@ -417,7 +417,7 @@ Her faz kendi başına çalışır durumda biter, test edilir ve push'lanır.
 
 ## 14. Uygulama durumu
 
-### Faz 0 ve Faz 1 (tamamlandı, gerçek telefonla Wi-Fi testi bekliyor)
+### Faz 0 ve Faz 1 (tamamlandı, telefonla test edildi)
 
 - PC: `proto.rs`, `net.rs`, `playout.rs`, `latency.rs`, `pipeline.rs`; TCP 5000 v1/v2 ayrımı,
   UDP 5001, "Allow Wi-Fi connections" (varsayılan kapalı; kapalıyken yalnızca 127.0.0.1 dinlenir),
@@ -461,3 +461,13 @@ Her faz kendi başına çalışır durumda biter, test edilir ve push'lanır.
 | %2.5 patlama kaybı + 5 sn'de bir 150 ms takılma | Dengeli | %3.7 (ilk sürüm %16) | 130 ms |
 | aynı | Kararlı | %2.5 | 100 ms |
 | USB v1 regresyon (300 ppm sürüklenme) | - | %0.09 | 10 ms |
+
+### Telefonla ilk Wi-Fi testi (POCO X6 Pro 2.4 GHz -> router -> PC Wi-Fi, Dengeli)
+
+- Ağ profili "Ortak" olmasına rağmen bağlantı engellenmedi.
+- 60 sn ekran açık + 90 sn ekran kapalı: kayıp 0, toplam ~0.2 sn esnetme (takılma), telefon
+  tarafında okuma boşluğu en fazla 22 ms, xrun 0.
+- Bu ağda p99 gecikme dalgalanması 10-100 ms arasında değişiyor; tampon buna göre 33-170 ms.
+- Düzeltme: hedef hızlı düştüğünde tampon tek seferde kırpılıyordu (duyulur atlama). Ölçülen
+  dalgalanma artık saniyede en fazla 3 ms düşüyor; tampon sürüklenme düzeltmesiyle
+  atlamasız küçülüyor (111 -> 33 ms, ~60 sn).
