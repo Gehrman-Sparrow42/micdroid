@@ -47,6 +47,7 @@ class AudioStreamer(private val context: Context) {
     /** Keeps [link] connected to the PC with the current settings. */
     private fun connectLoop() {
         var params: Pair<Connection, String>? = null
+        var usbPairTried = false
         while (running) {
             val want = UsbMicState.connection.value to UsbMicState.pcHost.value.trim()
             val current = link
@@ -63,8 +64,23 @@ class AudioStreamer(private val context: Context) {
             params = want
             try {
                 val l = when (want.first) {
-                    Connection.USB -> UsbLink.connect(SAMPLE_RATE)
-                    Connection.WIFI -> WifiLink.connect(context, want.second, SAMPLE_RATE, WifiLink.deviceName())
+                    Connection.USB -> UsbLink.connect(SAMPLE_RATE).also {
+                        // Pair on the side, so Wi-Fi works later without a cable.
+                        if (!usbPairTried && Pairing.pcNames(context).isEmpty()) {
+                            usbPairTried = true
+                            tryPairOverUsb()
+                        }
+                    }
+                    Connection.WIFI -> {
+                        val (l, host) = connectWifi(want.second)
+                        if (host != want.second) {
+                            // Found by discovery: remember it as the address to try first.
+                            UsbMicState.pcHost.value = host
+                            UsbMicState.save(context)
+                            params = Connection.WIFI to host
+                        }
+                        l
+                    }
                 }
                 if (!running) {
                     l.close()
@@ -86,6 +102,46 @@ class AudioStreamer(private val context: Context) {
                 if (!sleep(RETRY_MS)) break
             }
         }
+    }
+
+    /**
+     * Connect over Wi-Fi: to [host] if set, otherwise (or if it does not
+     * answer, e.g. the PC got a new address) to a PC found by [Discovery].
+     * Returns the link and the address that worked.
+     */
+    private fun connectWifi(host: String): Pair<WifiLink, String> {
+        var failure: IOException? = null
+        if (host.isNotEmpty()) {
+            try {
+                return connectPaired(host) to host
+            } catch (e: NotPairedException) {
+                throw e
+            } catch (e: IOException) {
+                failure = e
+            }
+        }
+        val found = Discovery.find(context, WifiLink.wifiNetwork(context))
+        val other = found.firstOrNull { it.host != host }
+            ?: throw failure ?: IOException(context.getString(R.string.err_no_pc_found))
+        Log.i(TAG, "found ${other.pcName} at ${other.host}")
+        return connectPaired(other.host) to other.host
+    }
+
+    /** [WifiLink.connect], pairing over the USB cable first if the PC asks for it. */
+    private fun connectPaired(host: String): WifiLink = try {
+        WifiLink.connect(context, host, SAMPLE_RATE, WifiLink.deviceName())
+    } catch (e: NotPairedException) {
+        Log.i(TAG, "not paired: ${e.message}")
+        if (!tryPairOverUsb()) throw NotPairedException(context.getString(R.string.err_not_paired))
+        WifiLink.connect(context, host, SAMPLE_RATE, WifiLink.deviceName())
+    }
+
+    private fun tryPairOverUsb(): Boolean = try {
+        Pairing.pairOverUsb(context)
+        true
+    } catch (e: IOException) {
+        Log.i(TAG, "pairing over USB failed: ${e.message}")
+        false
     }
 
     private fun sleep(ms: Long): Boolean = try {

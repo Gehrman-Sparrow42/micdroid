@@ -10,15 +10,20 @@ import java.io.OutputStream
  * Control: TCP to the PC's port 5000, starting with the magic `PMC2`, then
  * frames of `u32 LE length` + UTF-8 JSON (`{"t": "...", ...}`).
  * Audio: UDP datagrams with a 16-byte header followed by length-prefixed
- * PCM frames (the current one, plus the previous one when redundancy is on).
+ * PCM frames (the current one, plus the previous one when redundancy is on),
+ * encrypted with the session key ([AudioSealer]).
  */
 object Protocol2 {
     val MAGIC = "PMC2".toByteArray(Charsets.US_ASCII)
     const val VERSION = 2
     const val HEADER_LEN = 16
+    /** The PC's audio port; also where [Discovery] broadcasts. */
+    const val UDP_PORT = 5001
     const val TYPE_AUDIO = 1
     const val FLAG_REDUNDANT = 1
     const val FLAG_MUTED = 2
+    /** Payload is AES-GCM ciphertext + tag ([AudioSealer]). */
+    const val FLAG_ENCRYPTED = 4
     const val CODEC_PCM16 = 0
     const val MAX_CONTROL_LEN = 64 * 1024
 

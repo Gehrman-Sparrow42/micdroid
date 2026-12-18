@@ -19,7 +19,7 @@ use ringbuf::HeapProd;
 use crate::latency::Transport;
 use crate::net::{self, UdpRoute};
 use crate::pipeline::Pipeline;
-use crate::proto::{self, Msg};
+use crate::proto;
 use crate::state::{ClientInfo, Shared};
 
 pub const PORT: u16 = 5000;
@@ -160,17 +160,13 @@ fn handle_client(
     match &magic {
         b"PMIC" => handle_v1(stream, peer, magic, shared, producer, active),
         m if m == proto::MAGIC_V2 => {
-            let (name, rate, _ch) = match net::read_hello(&mut stream) {
-                Ok(h) => h,
-                Err(e) => {
-                    let _ = proto::write_msg(&mut stream, &Msg::Reject { reason: format!("{e:#}") });
-                    return Err(e);
-                }
+            let Some(accepted) = net::handshake(&mut stream, peer, shared)? else {
+                return Ok(()); // a pairing request, answered
             };
             let my_id = take_over(active, &stream);
             let result = {
                 let mut prod = producer.lock().unwrap();
-                net::run_session(stream, peer, name, rate, shared, &mut prod, route)
+                net::run_session(stream, peer, accepted, shared, &mut prod, route)
             };
             release(active, my_id);
             result

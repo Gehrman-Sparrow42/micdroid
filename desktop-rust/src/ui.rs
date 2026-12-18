@@ -385,7 +385,10 @@ impl App {
             return;
         }
         ui.horizontal(|ui| {
-            ui.label("PC address for the phone:");
+            ui.label("PC address:").on_hover_text(
+                "The phone finds this PC by itself when its address field is empty; \
+                 type this address there only if that fails.",
+            );
             match self.lan_ip {
                 Some(ip) => {
                     let text = ip.to_string();
@@ -406,6 +409,8 @@ impl App {
             "Phone and PC must be on the same network. If the phone cannot connect, set this network \
              to Private in Windows settings or allow USB Mic in Windows Firewall.",
         );
+        ui.add_space(6.0);
+        paired_phones(ui, &self.ctl.shared.pairings);
     }
 
     fn device_row(&mut self, ui: &mut egui::Ui, s: &mut Settings) {
@@ -531,6 +536,50 @@ fn status_grid(
         ui.label(text);
         ui.end_row();
     });
+}
+
+/// Phones allowed to connect over Wi-Fi, with a Remove button each.
+fn paired_phones(ui: &mut egui::Ui, pairings: &crate::pairing::Pairings) {
+    ui.label(egui::RichText::new("Paired phones").strong());
+    let list = pairings.list();
+    if list.is_empty() {
+        ui.weak(
+            "None yet. Connect the phone once with a USB cable and press Start in the app: it pairs \
+             automatically. Only paired phones can connect over Wi-Fi, and their audio is encrypted.",
+        );
+        return;
+    }
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
+    egui::Grid::new("paired").num_columns(3).spacing([12.0, 4.0]).show(ui, |ui| {
+        for d in &list {
+            ui.label(&d.name);
+            ui.weak(last_seen_text(d.last_seen, now));
+            if ui
+                .small_button("Remove")
+                .on_hover_text("This phone can no longer connect over Wi-Fi until it pairs again over USB.")
+                .clicked()
+            {
+                pairings.remove(&d.id);
+            }
+            ui.end_row();
+        }
+    });
+    ui.weak("To pair another phone, connect it once with a USB cable and press Start in the app.");
+}
+
+fn last_seen_text(last_seen: u64, now: u64) -> String {
+    if last_seen == 0 {
+        return "not used over Wi-Fi yet".into();
+    }
+    let ago = now.saturating_sub(last_seen);
+    match ago {
+        0..=119 => "on Wi-Fi just now".into(),
+        120..=7199 => format!("on Wi-Fi {} min ago", ago / 60),
+        7200..=172_799 => format!("on Wi-Fi {} h ago", ago / 3600),
+        _ => format!("on Wi-Fi {} days ago", ago / 86_400),
+    }
 }
 
 /// The connected phone as shown in the status grid.

@@ -103,6 +103,7 @@ class WifiLink private constructor(
     private val ctl: Socket,
     private val udp: DatagramSocket,
     private val sessionId: Int,
+    private val sealer: AudioSealer,
     redundancy: Boolean,
     pcName: String,
     frameSamples: Int,
@@ -111,7 +112,8 @@ class WifiLink private constructor(
     @Volatile private var redundancy = redundancy
     private val ctlOut = ctl.getOutputStream()
     private val packet = ByteArray(Protocol2.maxPacketLen(frameSamples))
-    private val datagram = DatagramPacket(packet, packet.size)
+    private val wire = ByteArray(packet.size + Crypto.TAG_LEN)
+    private val datagram = DatagramPacket(wire, wire.size)
     private val prev = ByteArray(frameSamples * 2)
     private var prevBytes = 0
     private var seq = 0
@@ -176,7 +178,9 @@ class WifiLink private constructor(
         // Keep this frame as the redundant copy for the next packet.
         System.arraycopy(packet, Protocol2.HEADER_LEN + 2, prev, 0, n * 2)
         prevBytes = n * 2
-        datagram.setData(packet, 0, len)
+        packet[2] = (packet[2].toInt() or Protocol2.FLAG_ENCRYPTED).toByte()
+        val wireLen = sealer.seal(packet, len, wire, sessionId, seq)
+        datagram.setData(wire, 0, wireLen)
         try {
             udp.send(datagram)
         } catch (e: IOException) {
@@ -200,7 +204,11 @@ class WifiLink private constructor(
     }
 
     companion object {
-        /** Connect to the PC app at [host] and perform the v2 handshake. */
+        /**
+         * Connect to the PC app at [host] and perform the v2 handshake (mutual
+         * authentication with the pairing key, see [Crypto]). Throws
+         * [NotPairedException] if the PC does not know this phone.
+         */
         fun connect(context: Context, host: String, sampleRate: Int, deviceName: String): WifiLink {
             if (host.isBlank()) throw IOException("no PC address set")
             val net = wifiNetwork(context)
@@ -212,6 +220,9 @@ class WifiLink private constructor(
                 s.soTimeout = HANDSHAKE_TIMEOUT_MS
                 val out = s.getOutputStream()
                 out.write(Protocol2.MAGIC)
+                val input = DataInputStream(s.getInputStream())
+                val deviceId = Pairing.deviceId(context)
+                val nonceC = Crypto.randomBytes(Crypto.NONCE_LEN)
                 val hello = JSONObject()
                     .put("t", "hello")
                     .put("v", Protocol2.VERSION)
@@ -219,13 +230,25 @@ class WifiLink private constructor(
                     .put("rate", sampleRate)
                     .put("channels", 1)
                     .put("codecs", JSONArray().put("pcm16"))
+                    .put("device_id", deviceId)
+                    .put("nonce_c", Crypto.b64(nonceC))
                 Protocol2.writeFrame(out, hello.toString())
-                val reply = JSONObject(Protocol2.readFrame(DataInputStream(s.getInputStream())))
-                when (reply.optString("t")) {
-                    "welcome" -> {}
-                    "reject" -> throw IOException("PC rejected: ${reply.optString("reason")}")
-                    else -> throw IOException("unexpected reply: ${reply.optString("t")}")
+                val challenge = expect(input, "challenge")
+                val pcId = challenge.getString("pc_id")
+                val pcName = challenge.optString("pc_name", host)
+                val key = Pairing.key(context, pcId)
+                    ?: throw NotPairedException("not paired with $pcName")
+                val nonceS = Crypto.unb64(challenge.getString("nonce_s"))
+                if (nonceS.size != Crypto.NONCE_LEN) throw IOException("bad challenge")
+                val transcript = Crypto.transcript(deviceId, pcId, nonceC, nonceS)
+                val mac = Crypto.mac(key, transcript, Crypto.ROLE_PHONE)
+                Protocol2.writeFrame(out, JSONObject().put("t", "auth").put("mac", Crypto.b64(mac)).toString())
+                val reply = expect(input, "welcome")
+                val pcMac = runCatching { Crypto.unb64(reply.getString("mac")) }.getOrNull()
+                if (pcMac == null || !Crypto.verifyMac(key, transcript, Crypto.ROLE_PC, pcMac)) {
+                    throw IOException("$pcName failed authentication: it is not the paired PC")
                 }
+                val sealer = AudioSealer(Crypto.audioKey(key, nonceC, nonceS))
                 val cfg = reply.getJSONObject("config")
                 if (cfg.optString("codec") != "pcm16") throw IOException("unsupported codec ${cfg.optString("codec")}")
                 val udp = DatagramSocket()
@@ -238,8 +261,8 @@ class WifiLink private constructor(
                     throw e
                 }
                 return WifiLink(
-                    context.applicationContext, net, s, udp, reply.getLong("session_id").toInt(), cfg.optBoolean("redundancy"),
-                    reply.optString("pc_name", host), sampleRate / 100,
+                    context.applicationContext, net, s, udp, reply.getLong("session_id").toInt(), sealer,
+                    cfg.optBoolean("redundancy"), reply.optString("pc_name", pcName), sampleRate / 100,
                 )
             } catch (e: Exception) {
                 runCatching { s.close() }
@@ -247,8 +270,24 @@ class WifiLink private constructor(
             }
         }
 
+        /** Read the next control message, which must be [type] (or a reject). */
+        private fun expect(input: DataInputStream, type: String): JSONObject {
+            val m = JSONObject(Protocol2.readFrame(input))
+            return when (m.optString("t")) {
+                type -> m
+                "reject" -> {
+                    val reason = m.optString("reason")
+                    throw if (m.optString("code") == "not_paired") NotPairedException(reason)
+                    else IOException("PC rejected: $reason")
+                }
+                // A PC app from before pairing answers hello with welcome.
+                "welcome" -> throw IOException("the PC app is too old for this phone app: update it")
+                else -> throw IOException("unexpected reply: ${m.optString("t")}")
+            }
+        }
+
         /** The Wi-Fi network if it is the active one, so sockets never go over mobile data. */
-        private fun wifiNetwork(context: Context): Network? {
+        fun wifiNetwork(context: Context): Network? {
             val cm = context.getSystemService(ConnectivityManager::class.java) ?: return null
             val n = cm.activeNetwork ?: return null
             val caps = cm.getNetworkCapabilities(n) ?: return null

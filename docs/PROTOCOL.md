@@ -53,8 +53,8 @@ The PC closes the connection if no bytes arrive for 3 s. The phone reconnects
 
 # v2 (Wi-Fi)
 
-Status: phase 1 of docs/WIFI_PLAN.md. No authentication or encryption yet
-(planned for phase 4); the PC only listens on the network while
+Status: phases 1-4 of docs/WIFI_PLAN.md: paired phones only, mutual
+authentication, encrypted audio. The PC only listens on the network while
 "Allow Wi-Fi connections" is on.
 
 ## 1. Control connection (TCP, PC port 5000)
@@ -63,11 +63,40 @@ The phone connects, sends the 4 bytes `PMC2`, then control frames:
 `u32 length` + UTF-8 JSON object with a `"t"` tag. Frames are at most 64 KiB.
 
 ```
-phone -> PC  {"t":"hello","v":2,"device_name":"POCO X6 Pro","rate":48000,"channels":1,"codecs":["pcm16"]}
+phone -> PC  {"t":"hello","v":2,"device_name":"POCO X6 Pro","rate":48000,"channels":1,"codecs":["pcm16"],
+              "device_id":"<uuid>","nonce_c":"<16 bytes, base64>"}
+PC -> phone  {"t":"challenge","pc_id":"<32 hex>","pc_name":"BERKAYPC","nonce_s":"<16 bytes, base64>"}
+phone -> PC  {"t":"auth","mac":"<HMAC, base64>"}
 PC -> phone  {"t":"welcome","v":2,"pc_name":"BERKAYPC","udp_port":5001,"session_id":123456789,
-              "config":{"codec":"pcm16","frame_ms":10,"redundancy":false}}
-         or  {"t":"reject","reason":"..."}
+              "config":{"codec":"pcm16","frame_ms":10,"redundancy":false},"mac":"<HMAC, base64>"}
+any step: PC -> phone  {"t":"reject","reason":"...","code":"not_paired"|"update_app"}
 ```
+
+### Pairing and authentication
+
+A phone pairs once over USB: through the adb tunnel it opens a control
+connection, sends `PMC2` and `{"t":"pair_request","device_id","device_name"}`,
+and gets `{"t":"pair","pc_id","pc_name","key":"<32 bytes, base64>"}`. The PC
+accepts pairing requests only from loopback addresses (the adb tunnel or a
+local tool) and replaces any older key of that device. It stores keys
+encrypted with Windows DPAPI (`%LOCALAPPDATA%\usbmic\pairings.json`); the
+phone encrypts them with a key in the Android Keystore.
+
+With the pairing key `K` and
+`transcript = "usbmic-v2\n" + device_id + "\n" + pc_id + "\n" + b64(nonce_c) + "\n" + b64(nonce_s)`:
+
+- `auth.mac = HMAC-SHA256(K, transcript + "\ncli")`: the phone knows `K`.
+- `welcome.mac = HMAC-SHA256(K, transcript + "\nsrv")`: the PC knows `K`.
+  The phone sends no audio before checking it.
+- Session audio key: `HKDF-SHA256(ikm = K, salt = nonce_c || nonce_s,
+  info = "usbmic audio v2")`, 16 bytes.
+
+A hello from an unknown device, or a wrong MAC, gets `reject` with code
+`not_paired`; the phone then tries to pair over USB and otherwise tells the
+user to connect the cable once. A hello without `device_id` (an app from
+before pairing) gets code `update_app`. Control messages after the handshake
+are not authenticated: someone on the network path could fake a `ping`
+or `report`, but cannot inject, read or replay audio.
 
 During the session:
 
@@ -106,7 +135,7 @@ phone reconnects 1 s after any failure; a new session replaces the old one.
 |---:|---:|---|---|
 | 0 | 1 | version | `2` |
 | 1 | 1 | type | `1` = audio |
-| 2 | 1 | flags | bit 0: redundant frame follows, bit 1: phone muted |
+| 2 | 1 | flags | bit 0: redundant frame follows, bit 1: phone muted, bit 2: encrypted (always set) |
 | 3 | 1 | codec | `0` = pcm16 |
 | 4 | 4 | session_id | from `welcome`; other values are dropped |
 | 8 | 4 | seq | +1 per packet |
@@ -114,6 +143,15 @@ phone reconnects 1 s after any failure; a new session replaces the old one.
 | 16 | 2 | len | bytes in the frame |
 | 18 | len | frame | 10 ms of mono i16 PCM (960 bytes at 48 kHz) |
 | ... | 2 + n | redundant frame | only with flag bit 0: the previous packet's frame (`seq - 1`) |
+| end | 16 | tag | AES-GCM tag |
+
+Everything after the 16-byte header is AES-128-GCM ciphertext under the
+session audio key, followed by the tag. The header is the associated data
+(authenticated, not encrypted), and the 12-byte nonce is
+`session_id (u32 LE) || seq (u32 LE) || 0 (u32)`; the key changes every
+session, so a nonce never repeats under one key. The PC drops packets that
+are not encrypted, fail authentication, or whose `seq` was already seen or
+is 64 or more behind the newest (replay window).
 
 The phone marks the socket with DSCP EF (traffic class `0xB8`) so Wi-Fi
 sends it in the WMM voice access class, binds it to the Wi-Fi network, and

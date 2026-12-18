@@ -1,6 +1,6 @@
 # Wi-Fi Desteği: Tasarım ve Uygulama Planı
 
-> Durum: **Faz 0, 1 ve 2 uygulandı** (bkz. §14). 5 GHz'de tarama sonrası hızlı boşaltmayla p95 gecikme 78 ms; 30 dk kesintisiz ekran kapalı test henüz tekrarlanmadı. Faz 3-6 bekliyor. Hedef sürüm: protokol v2, masaüstü 0.3, Android 0.3.
+> Durum: **Faz 0, 1, 2 ve 4 uygulandı** (bkz. §14; Faz 4'te QR eşleştirme yok, keşif mDNS yerine UDP yayını). Faz 3, 5 ve 6 bekliyor. Hedef sürüm: protokol v2, masaüstü 0.3, Android 0.3.
 > Kararlar: gecikme ön ayarları seçilebilir (§6.5), QR eşleştirme ilk sürümde var (§4.4),
 > ham PCM Wi-Fi'da seçenek olarak kalıyor (§7).
 > Bu belge USB sürümünün (protokol v1, `docs/PROTOCOL.md`) üzerine kurulur; mevcut
@@ -589,3 +589,39 @@ Son 2 dakikada 20 çıkış underrun'ı oldu; zamanı PC'de 41 sn'lik bir derlem
 Arayüz: telefon durum kartında Wi-Fi bandı (5 GHz yeşil, 2.4 GHz amber + uyarı) ve
 gecikme / tampon / kayıp / gidiş-dönüş ızgarası; PC durumunda "Wi-Fi 5 GHz" ve 2.4 GHz uyarısı
 (telefon `pong`'da `f_mhz` gönderiyor).
+
+Tekrar ölçüm (derleme yokken, 10 dk, ekran kapalı): **yeni çıkış underrun'ı 0**; önceki 20 underrun
+PC'deki derlemenin CPU yükündendi. Bu sefer tarama kümesi 2 dk'da bir geldi ve boşluklar 188 ms'ye
+çıktı: medyan 64 ms, p95 138 ms, gizleme %0.08. p95 tarama sıklığına bağlı; küme sırasında tamponun
+büyümesi bilinçli (yoksa gizleme artıyor).
+
+### Faz 4: güvenlik, eşleştirme, keşif (19 Aralık 2026)
+
+- **Eşleştirme USB ile, sıfır arayüz:** telefon Wi-Fi'da `not_paired` reddi alırsa (veya USB modunda
+  hiç eşleşmesi yoksa) adb tünelinden `pair_request` gönderir; PC yalnızca loopback'ten gelen isteği
+  kabul eder, 32 baytlık anahtar üretir. PC'de DPAPI ile `pairings.json`'da (plan: `settings.json`;
+  ayrı dosya, çünkü ayarlar sık yazılıyor), telefonda Android Keystore AES anahtarıyla şifreli.
+- **Karşılıklı doğrulama + şifreleme** §4.1'deki gibi (HMAC-SHA256 transcript, HKDF oturum anahtarı,
+  AES-128-GCM, başlık AAD, nonce = session_id||seq). Yansıtma olmasın diye MAC'lerde `cli`/`srv`
+  etiketi. 64 paketlik tekrar penceresi, yalnızca doğrulanmış paketler pencereyi ilerletir.
+- Eşleştirmeden sonraki kontrol mesajları (ping/report) doğrulanmıyor: sahte ping/report
+  enjekte edilebilir ama ses enjekte edilemez, okunamaz, tekrarlanamaz. Bilinçli sınır.
+- **Keşif (plandan sapma):** mDNS yerine UDP 5001'e `PMD2` yayını; PC `pc_id`/`pc_name` ile
+  yanıtlıyor. Sebep: güvenlik duvarında zaten açık port, yeni bağımlılık yok, Xiaomi NsdManager
+  sorunlarından kaçınma. Wi-Fi yayınları onaysız/tekrarsız gittiği için yanıt yoksa alt ağa unicast
+  tarama (en fazla 1024 adres). Adres boşsa keşif; kayıtlı adres yanıt vermezse keşif ve bulunan
+  adres kaydediliyor (plandaki "son bilinen IP" yedeği).
+- **QR eşleştirme yapılmadı** (kamera + zxing gerektiriyor; USB ile eşleştirme yeterli görüldü).
+- PC arayüzü: "Paired phones" listesi (son görülme, **Remove**). Telefon: eşleşmemiş/PC bulunamadı
+  hataları (EN/TR), adres alanı "boş bırak, otomatik bulunur".
+
+Kabul:
+- Eşleşmemiş cihaz reddediliyor: `wifi_sender.py --no-pair` -> `reject` `not_paired`. ✓
+- Değiştirilmiş/tekrarlanmış paketler atılıyor: birim testleri (GCM bit çevirme, başlık, seq, başka
+  oturum anahtarı; tekrar penceresi) + simülatör `--tamper 10 --replay 10 --duplicate 10`:
+  1500 paket, 435 sahte/tekrar paket atıldı (~450 beklenen), ses kaybı %0. ✓
+- Telefon "Başlat" -> PC'yi IP girmeden buluyor: boş adres ve yanlış adres (192.168.1.250/.251)
+  denemelerinin hepsinde `BERKAYPC@192.168.1.118` bulundu ve bağlandı. Bir denemede iki tur yayın da
+  yanıtsız kaldı; unicast tarama bu yüzden eklendi. ✓
+- Gerçek telefon: kurulumdan sonra ilk Başlat'ta `not_paired` -> USB ile eşleşme (130 ms) ->
+  şifreli oturum. PC ve telefon aynı Python test vektörlerini geçiyor (`known_answers`, `CryptoTest`).

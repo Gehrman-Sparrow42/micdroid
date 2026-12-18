@@ -62,8 +62,13 @@ impl Default for Settings {
     }
 }
 
+/// %LOCALAPPDATA%\usbmic: settings, pairings and the log.
+pub fn data_dir() -> Option<PathBuf> {
+    std::env::var_os("LOCALAPPDATA").map(|d| PathBuf::from(d).join("usbmic"))
+}
+
 fn path() -> Option<PathBuf> {
-    std::env::var_os("LOCALAPPDATA").map(|d| PathBuf::from(d).join("usbmic").join("settings.json"))
+    data_dir().map(|d| d.join("settings.json"))
 }
 
 impl Settings {

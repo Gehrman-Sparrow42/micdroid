@@ -11,6 +11,9 @@ use anyhow::{bail, ensure, Context, Result};
 use serde::{Deserialize, Serialize};
 
 pub const MAGIC_V2: &[u8; 4] = b"PMC2";
+/// Discovery datagrams on the UDP port: `PMD2` + JSON. The phone broadcasts
+/// `{"t":"discover"}`, the PC answers `{"t":"here","pc_id","pc_name"}`.
+pub const MAGIC_DISCOVER: &[u8; 4] = b"PMD2";
 pub const UDP_PORT: u16 = 5001;
 pub const VERSION: u8 = 2;
 pub const HEADER_LEN: usize = 16;
@@ -22,6 +25,8 @@ pub const TYPE_AUDIO: u8 = 1;
 pub const TYPE_KEEPALIVE: u8 = 2;
 
 pub const FLAG_REDUNDANT: u8 = 1 << 0;
+/// The payload after the header is AES-GCM ciphertext + tag (see crypto.rs).
+pub const FLAG_ENCRYPTED: u8 = 1 << 2;
 /// Informational: the phone is muted (it still sends silence).
 #[allow(dead_code)]
 pub const FLAG_MUTED: u8 = 1 << 1;
@@ -46,6 +51,22 @@ pub enum Msg {
         rate: u32,
         channels: u16,
         codecs: Vec<String>,
+        /// Stable random id of the phone (pairing lookup). Missing: an app
+        /// from before pairing, which is rejected with a hint to update.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        device_id: Option<String>,
+        /// 16 random bytes, base64.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        nonce_c: Option<String>,
+    },
+    /// Over the USB tunnel only: ask the PC for a pairing key.
+    PairRequest {
+        device_id: String,
+        device_name: String,
+    },
+    /// HMAC proving the phone knows the pairing key (crypto.rs).
+    Auth {
+        mac: String,
     },
     Pong {
         /// Echo of `Ping::t_pc`.
@@ -67,15 +88,32 @@ pub enum Msg {
     Bye,
 
     // PC -> phone
+    /// Reply to `pair_request`: the new pairing key (base64, 32 bytes).
+    Pair {
+        pc_id: String,
+        pc_name: String,
+        key: String,
+    },
+    /// Reply to `hello` from a paired phone: the PC's nonce for the MACs.
+    Challenge {
+        pc_id: String,
+        pc_name: String,
+        nonce_s: String,
+    },
     Welcome {
         v: u32,
         pc_name: String,
         udp_port: u16,
         session_id: u32,
         config: StreamConfig,
+        /// HMAC proving the PC knows the pairing key.
+        mac: String,
     },
     Reject {
         reason: String,
+        /// Machine-readable reason: `not_paired`, `update_app`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        code: Option<String>,
     },
     /// `t_pc`: PC clock in microseconds since the session started.
     Ping {
@@ -169,9 +207,15 @@ pub struct AudioPacket<'a> {
     pub redundant: Option<&'a [u8]>,
 }
 
+#[cfg(test)]
 pub fn parse_audio(b: &[u8]) -> Result<AudioPacket<'_>> {
     let header = AudioHeader::parse(b)?;
-    let mut rest = &b[HEADER_LEN..];
+    parse_audio_body(header, &b[HEADER_LEN..])
+}
+
+/// Parse the (decrypted) payload that follows `header`.
+pub fn parse_audio_body(header: AudioHeader, body: &[u8]) -> Result<AudioPacket<'_>> {
+    let mut rest = body;
     let mut take = |what: &str| -> Result<&[u8]> {
         ensure!(rest.len() >= 2, "truncated {what} length");
         let n = u16::from_le_bytes([rest[0], rest[1]]) as usize;
@@ -273,6 +317,8 @@ mod tests {
             rate: 48000,
             channels: 1,
             codecs: vec!["pcm16".into()],
+            device_id: Some("phone-0001".into()),
+            nonce_c: None,
         };
         let mut buf = Vec::new();
         write_msg(&mut buf, &m).unwrap();

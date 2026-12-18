@@ -75,6 +75,8 @@ pub enum OutputStatus {
 }
 
 pub struct Shared {
+    /// Paired phones and their keys (Wi-Fi authentication).
+    pub pairings: crate::pairing::Pairings,
     // --- controls (UI -> workers)
     pub gain: AtomicF32, // linear
     pub muted: AtomicBool,
@@ -158,8 +160,9 @@ pub struct Shared {
 
 impl Shared {
     /// Controls start at neutral values; call `Settings::apply` afterwards.
-    pub fn new() -> Self {
+    pub fn new(pairings: crate::pairing::Pairings) -> Self {
         Self {
+            pairings,
             gain: AtomicF32::new(1.0),
             muted: AtomicBool::new(false),
             target_ms: AtomicF32::new(30.0),

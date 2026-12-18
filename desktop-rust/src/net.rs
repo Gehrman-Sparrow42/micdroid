@@ -10,16 +10,17 @@ use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use anyhow::{bail, Context, Result};
+use anyhow::{anyhow, bail, ensure, Context, Result};
 use ringbuf::traits::Observer;
 use ringbuf::HeapProd;
 
+use crate::crypto::{self, AudioCipher, ReplayWindow, Role};
 use crate::latency::{self, Preset, Transport};
 use crate::drain::QuietDrain;
 use crate::measure::{ClockSync, Histogram, Window};
 use crate::pipeline::Pipeline;
 use crate::playout::Playout;
-use crate::proto::{self, Msg, StreamConfig, CODEC_PCM16, TYPE_AUDIO};
+use crate::proto::{self, AudioHeader, Msg, StreamConfig, CODEC_PCM16, FLAG_ENCRYPTED, HEADER_LEN, TYPE_AUDIO};
 use crate::state::{ClientInfo, Shared};
 
 /// Control link is considered dead after this long without any message
@@ -185,28 +186,57 @@ pub enum Event {
     ControlClosed(String),
 }
 
-/// Where the UDP thread delivers packets: (session id, channel) of the
-/// active v2 session.
+/// The active v2 session as the UDP thread sees it.
+struct Route {
+    id: u32,
+    tx: Sender<Event>,
+    cipher: AudioCipher,
+    replay: ReplayWindow,
+}
+
+/// Where the UDP thread delivers packets: the active v2 session.
 #[derive(Default)]
-pub struct UdpRoute(Mutex<Option<(u32, Sender<Event>)>>);
+pub struct UdpRoute(Mutex<Option<Route>>);
 
 impl UdpRoute {
-    fn set(&self, id: u32, tx: Sender<Event>) {
-        *self.0.lock().unwrap() = Some((id, tx));
+    fn set(&self, id: u32, tx: Sender<Event>, cipher: AudioCipher) {
+        *self.0.lock().unwrap() = Some(Route { id, tx, cipher, replay: ReplayWindow::default() });
     }
 
     fn clear(&self, id: u32) {
         let mut r = self.0.lock().unwrap();
-        if r.as_ref().is_some_and(|(cur, _)| *cur == id) {
+        if r.as_ref().is_some_and(|r| r.id == id) {
             *r = None;
         }
     }
 
-    fn deliver(&self, id: u32, ev: Event) -> bool {
-        match &*self.0.lock().unwrap() {
-            Some((cur, tx)) if *cur == id => tx.send(ev).is_ok(),
-            _ => false,
+    /// Authenticate, decrypt and forward one datagram. Err says why it was
+    /// dropped: wrong session, not encrypted, forged/corrupt, or replayed.
+    fn deliver(&self, buf: &mut [u8], arrival: Instant, from: SocketAddr) -> Result<()> {
+        let h = AudioHeader::parse(buf)?;
+        let mut guard = self.0.lock().unwrap();
+        let route = guard
+            .as_mut()
+            .filter(|r| r.id == h.session_id)
+            .ok_or_else(|| anyhow!("no session {:08x}", h.session_id))?;
+        ensure!(h.flags & FLAG_ENCRYPTED != 0, "unencrypted packet");
+        let (head, body) = buf.split_at_mut(HEADER_LEN);
+        let n = route.cipher.open(h.session_id, h.seq, head, body)?;
+        // Only authentic packets may move the window.
+        ensure!(route.replay.accept(h.seq), "replayed or too old (seq {})", h.seq);
+        if h.kind != TYPE_AUDIO || h.codec != CODEC_PCM16 {
+            return Ok(());
         }
+        let pkt = proto::parse_audio_body(h, &body[..n])?;
+        let ev = Event::Packet {
+            seq: h.seq,
+            sample_index: h.sample_index,
+            primary: pkt.primary.to_vec(),
+            redundant: pkt.redundant.map(<[u8]>::to_vec),
+            arrival,
+            from,
+        };
+        route.tx.send(ev).map_err(|_| anyhow!("session ended"))
     }
 }
 
@@ -248,27 +278,12 @@ pub fn spawn_udp(shared: Arc<Shared>, route: Arc<UdpRoute>) {
                     };
                     let arrival = Instant::now();
                     shared.bytes_received.fetch_add(n as u64, Ordering::Relaxed);
-                    let pkt = match proto::parse_audio(&buf[..n]) {
-                        Ok(p) => p,
-                        Err(e) => {
-                            log::debug!("bad datagram from {from}: {e:#}");
-                            shared.udp_rejected.fetch_add(1, Ordering::Relaxed);
-                            continue;
-                        }
-                    };
-                    let h = pkt.header;
-                    if h.kind != TYPE_AUDIO || h.codec != CODEC_PCM16 {
+                    if buf[..n].starts_with(proto::MAGIC_DISCOVER) {
+                        answer_discovery(&sock, &buf[4..n], from, &shared);
                         continue;
                     }
-                    let ev = Event::Packet {
-                        seq: h.seq,
-                        sample_index: h.sample_index,
-                        primary: pkt.primary.to_vec(),
-                        redundant: pkt.redundant.map(<[u8]>::to_vec),
-                        arrival,
-                        from,
-                    };
-                    if !route.deliver(h.session_id, ev) {
+                    if let Err(e) = route.deliver(&mut buf[..n], arrival, from) {
+                        log::debug!("dropped datagram from {from}: {e:#}");
                         shared.udp_rejected.fetch_add(1, Ordering::Relaxed);
                     }
                 }
@@ -276,6 +291,22 @@ pub fn spawn_udp(shared: Arc<Shared>, route: Arc<UdpRoute>) {
             }
         })
         .expect("spawn udp thread");
+}
+
+/// Tell a phone looking for PC apps (a `PMD2` broadcast) who we are.
+fn answer_discovery(sock: &UdpSocket, body: &[u8], from: SocketAddr, shared: &Shared) {
+    let is_discover = serde_json::from_slice::<serde_json::Value>(body)
+        .is_ok_and(|v| v.get("t").and_then(|t| t.as_str()) == Some("discover"));
+    if !is_discover {
+        return;
+    }
+    let reply = serde_json::json!({ "t": "here", "pc_id": shared.pairings.pc_id(), "pc_name": pc_name() });
+    let mut out = proto::MAGIC_DISCOVER.to_vec();
+    out.extend_from_slice(reply.to_string().as_bytes());
+    match sock.send_to(&out, from) {
+        Ok(_) => log::debug!("answered discovery from {from}"),
+        Err(e) => log::debug!("cannot answer discovery from {from}: {e}"),
+    }
 }
 
 /// The PC's LAN address (the interface of the default route). Connecting a
@@ -316,18 +347,6 @@ pub fn fmt_ip(ip: [u8; 4]) -> String {
     format!("{}.{}.{}.{}", ip[0], ip[1], ip[2], ip[3])
 }
 
-fn random_u32() -> u32 {
-    use std::hash::{BuildHasher, Hasher};
-    let mut h = std::collections::hash_map::RandomState::new().build_hasher();
-    h.write_u128(
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_nanos())
-            .unwrap_or(0),
-    );
-    h.finish() as u32
-}
-
 pub fn stream_config(shared: &Shared) -> StreamConfig {
     let preset = Preset::from_u8(shared.preset.load(Ordering::Relaxed));
     StreamConfig {
@@ -338,25 +357,120 @@ pub fn stream_config(shared: &Shared) -> StreamConfig {
 }
 
 /// Read and validate the phone's hello (the `PMC2` magic was already read).
-pub fn read_hello(stream: &mut TcpStream) -> Result<(String, u32, u16)> {
-    match proto::read_msg(stream).context("reading hello")? {
-        Msg::Hello { v, device_name, rate, channels, codecs } => {
-            if v != 2 {
-                bail!("unsupported protocol version {v}");
+/// A phone that passed the v2 handshake.
+pub struct Accepted {
+    device_id: String,
+    device_name: String,
+    rate: u32,
+    audio_key: [u8; 16],
+    /// The PC's MAC for the welcome message.
+    pc_mac: String,
+}
+
+pub fn pc_name() -> String {
+    std::env::var("COMPUTERNAME").unwrap_or_else(|_| "PC".into())
+}
+
+/// Send a reject and return it as the error that ends the connection.
+fn reject(stream: &mut TcpStream, code: Option<&str>, reason: impl Into<String>) -> anyhow::Error {
+    let reason = reason.into();
+    let _ = proto::write_msg(stream, &Msg::Reject { reason: reason.clone(), code: code.map(str::to_string) });
+    anyhow!("rejected: {reason}")
+}
+
+/// Handle the first v2 message. A `hello` from a paired phone runs the
+/// mutual authentication and returns the session to start; a `pair_request`
+/// (USB tunnel only) is answered here and returns None.
+pub fn handshake(stream: &mut TcpStream, peer: SocketAddr, shared: &Shared) -> Result<Option<Accepted>> {
+    let (v, device_name, rate, channels, codecs, device_id, nonce_c) =
+        match proto::read_msg(stream).context("reading hello")? {
+            Msg::PairRequest { device_id, device_name } => {
+                pair(stream, peer, shared, &device_id, &device_name)?;
+                return Ok(None);
             }
-            if channels != 1 {
-                bail!("unsupported channel count {channels}");
+            Msg::Hello { v, device_name, rate, channels, codecs, device_id, nonce_c } => {
+                (v, device_name, rate, channels, codecs, device_id, nonce_c)
             }
-            if !(8_000..=192_000).contains(&rate) {
-                bail!("unsupported sample rate {rate}");
-            }
-            if !codecs.iter().any(|c| c == "pcm16") {
-                bail!("no common codec (phone offers {codecs:?})");
-            }
-            Ok((device_name, rate, channels))
-        }
-        other => bail!("expected hello, got {other:?}"),
+            other => return Err(reject(stream, None, format!("expected hello, got {other:?}"))),
+        };
+    if v != 2 {
+        return Err(reject(stream, None, format!("unsupported protocol version {v}")));
     }
+    if channels != 1 {
+        return Err(reject(stream, None, format!("unsupported channel count {channels}")));
+    }
+    if !(8_000..=192_000).contains(&rate) {
+        return Err(reject(stream, None, format!("unsupported sample rate {rate}")));
+    }
+    if !codecs.iter().any(|c| c == "pcm16") {
+        return Err(reject(stream, None, format!("no common codec (phone offers {codecs:?})")));
+    }
+    let (Some(device_id), Some(nonce_c)) = (device_id, nonce_c) else {
+        return Err(reject(stream, Some("update_app"), "the phone app is too old for this PC app: update it"));
+    };
+    if !crypto::valid_id(&device_id) {
+        return Err(reject(stream, None, "bad device id"));
+    }
+    let nonce_c = match crypto::unb64_exact::<{ crypto::NONCE_LEN }>(&nonce_c, "nonce_c") {
+        Ok(n) => n,
+        Err(e) => return Err(reject(stream, None, format!("{e:#}"))),
+    };
+    let Some(key) = shared.pairings.key_for(&device_id) else {
+        log::info!("{device_name:?} ({device_id}) at {peer} is not paired");
+        return Err(reject(
+            stream,
+            Some("not_paired"),
+            "this phone is not paired with this PC: connect it once with a USB cable to pair",
+        ));
+    };
+
+    let pc_id = shared.pairings.pc_id();
+    let nonce_s = crypto::random_bytes::<{ crypto::NONCE_LEN }>();
+    proto::write_msg(
+        stream,
+        &Msg::Challenge { pc_id: pc_id.clone(), pc_name: pc_name(), nonce_s: crypto::b64(&nonce_s) },
+    )?;
+    let transcript = crypto::transcript(&device_id, &pc_id, &nonce_c, &nonce_s);
+    let ok = match proto::read_msg(stream).context("reading auth")? {
+        Msg::Auth { mac } => crypto::unb64(&mac).is_ok_and(|m| crypto::verify_mac(&key, &transcript, Role::Phone, &m)),
+        _ => false,
+    };
+    if !ok {
+        log::warn!("{device_name:?} ({device_id}) at {peer} failed authentication");
+        return Err(reject(
+            stream,
+            Some("not_paired"),
+            "authentication failed: pair the phone again by connecting it with a USB cable",
+        ));
+    }
+    Ok(Some(Accepted {
+        audio_key: crypto::audio_key(&key, &nonce_c, &nonce_s),
+        pc_mac: crypto::b64(&crypto::mac(&key, &transcript, Role::Pc)),
+        device_id,
+        device_name,
+        rate,
+    }))
+}
+
+/// Answer a pairing request. Only connections from this machine qualify:
+/// the adb tunnel (a phone on a USB cable) or a local test tool.
+fn pair(stream: &mut TcpStream, peer: SocketAddr, shared: &Shared, device_id: &str, device_name: &str) -> Result<()> {
+    if !peer.ip().is_loopback() {
+        return Err(reject(stream, None, "pairing is only possible over USB"));
+    }
+    if !crypto::valid_id(device_id) {
+        return Err(reject(stream, None, "bad device id"));
+    }
+    let key = match shared.pairings.pair(device_id, device_name) {
+        Ok(k) => k,
+        Err(e) => return Err(reject(stream, None, format!("{e:#}"))),
+    };
+    proto::write_msg(
+        stream,
+        &Msg::Pair { pc_id: shared.pairings.pc_id(), pc_name: pc_name(), key: crypto::b64(&key) },
+    )?;
+    log::info!("paired {device_name:?} ({device_id})");
+    Ok(())
 }
 
 /// Run one v2 session until the phone disconnects or is replaced.
@@ -364,22 +478,30 @@ pub fn read_hello(stream: &mut TcpStream) -> Result<(String, u32, u16)> {
 pub fn run_session(
     mut stream: TcpStream,
     peer: SocketAddr,
-    device_name: String,
-    rate: u32,
+    accepted: Accepted,
     shared: &Shared,
     prod: &mut HeapProd<f32>,
     route: &UdpRoute,
 ) -> Result<()> {
-    let session_id = random_u32();
+    let Accepted { device_id, device_name, rate, audio_key, pc_mac } = accepted;
+    let session_id = u32::from_le_bytes(crypto::random_bytes());
     let (tx, rx) = mpsc::channel();
-    route.set(session_id, tx.clone());
+    route.set(session_id, tx.clone(), AudioCipher::new(&audio_key));
+    let rejected_before = shared.udp_rejected.load(Ordering::Relaxed);
     let result = (|| {
         let mut config = stream_config(shared);
-        let pc_name = std::env::var("COMPUTERNAME").unwrap_or_else(|_| "PC".into());
         proto::write_msg(
             &mut stream,
-            &Msg::Welcome { v: 2, pc_name, udp_port: proto::UDP_PORT, session_id, config: config.clone() },
+            &Msg::Welcome {
+                v: 2,
+                pc_name: pc_name(),
+                udp_port: proto::UDP_PORT,
+                session_id,
+                config: config.clone(),
+                mac: pc_mac,
+            },
         )?;
+        shared.pairings.touch(&device_id, &device_name);
         log::info!(
             "Wi-Fi session {session_id:08x} with {device_name:?} at {peer}: {rate} Hz, redundancy {}",
             config.redundancy
@@ -419,6 +541,10 @@ pub fn run_session(
         session_loop(&mut stream, &rx, rate, shared, prod, &mut config)
     })();
     route.clear(session_id);
+    let rejected = shared.udp_rejected.load(Ordering::Relaxed) - rejected_before;
+    if rejected > 0 {
+        log::info!("dropped {rejected} datagrams during the session (forged, replayed, or for another session)");
+    }
     let _ = stream.shutdown(std::net::Shutdown::Both);
     *shared.client.lock().unwrap() = None;
     shared.input_rate.store(0, Ordering::Relaxed);

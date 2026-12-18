@@ -56,8 +56,8 @@ no ads, no time limits, no account, and no network connection involved.
 
 - **Wi-Fi mode (experimental).** Audio over UDP with packet re-ordering, loss
   concealment, optional redundant packets, and a buffer that adapts to the
-  measured network jitter. Off by default on the PC; not encrypted yet, so use
-  it on a trusted network only. See [Wi-Fi](#wi-fi-experimental).
+  measured network jitter. Off by default on the PC. Only paired phones can
+  connect, and the audio is encrypted (AES-GCM). See [Wi-Fi](#wi-fi-experimental).
 - **Latency presets.** Low latency, Balanced, Stable, or Custom.
 
 ## Requirements
@@ -114,11 +114,15 @@ You can lock the phone; streaming continues.
 
 ## Wi-Fi (experimental)
 
-1. In the PC window, turn on **Allow Wi-Fi connections**. The window then shows
-   the PC address to use.
-2. On the phone, choose **Wi-Fi** under Connection, enter that address, and
-   press **Start**.
-3. If the phone cannot connect, the Windows network profile is probably
+1. In the PC window, turn on **Allow Wi-Fi connections**.
+2. Pair the phone once: connect it with the USB cable (as in
+   [Getting started](#getting-started)), choose **Wi-Fi** under Connection,
+   and press **Start**. The phone pairs through the cable by itself; the PC
+   window lists it under **Paired phones**.
+3. From then on the cable is not needed: press **Start** on the same network
+   and the phone finds the PC by itself. Leave the address field empty, or
+   type the address the PC window shows if finding it fails.
+4. If the phone cannot connect, the Windows network profile is probably
    "Public". Set it to "Private" or allow USB Mic in Windows Firewall
    (TCP 5000, UDP 5001).
 
@@ -127,9 +131,12 @@ than 2.4 GHz. The **Stable** preset sends every frame twice and uses a larger
 buffer for busy networks. The phone shows packet loss, jitter, buffer size, and
 round-trip time while streaming.
 
-Version 1 of Wi-Fi mode has no authentication or encryption: anyone on the same
-network could send audio to the PC while the option is on. Pairing and
-encryption are planned (see [docs/WIFI_PLAN.md](docs/WIFI_PLAN.md)).
+Security: the phone and the PC prove to each other that they hold the key
+made at pairing, and every audio packet is encrypted and authenticated with a
+fresh key per session; forged or replayed packets are dropped. The PC keeps
+the keys encrypted with Windows DPAPI, the phone in the Android Keystore.
+**Remove** in the PC's paired list revokes a phone. Details:
+[docs/PROTOCOL.md](docs/PROTOCOL.md).
 
 ## Configuration
 
@@ -165,6 +172,11 @@ plug it back in, and accept the prompt on the phone.
 On Xiaomi/HyperOS, enable **Install via USB** in Developer options. If you
 declined the on-screen install prompt once, the system may cancel later
 attempts without asking until you turn the option off and on again.
+
+**The phone says it is not paired with this PC.**
+Connect it once with the USB cable (USB debugging on, PC app running) and
+press Start; it pairs and then continues over Wi-Fi. This also happens after
+**Remove** in the PC window, or after reinstalling either app.
 
 **Audio crackles or drops out.**
 Raise the jitter buffer target in the PC window. The *Latency & diagnostics*
@@ -234,7 +246,10 @@ desktop-rust/               Windows receiver
   src/controller.rs         starts and supervises the worker threads
   src/adb.rs                finds adb, watches for devices, maintains the tunnel
   src/server.rs             TCP listener, USB protocol (v1)
-  src/net.rs                Wi-Fi sessions (v2): control, UDP receiver
+  src/net.rs                Wi-Fi sessions (v2): handshake, control, UDP receiver, discovery
+  src/crypto.rs             handshake MACs, AES-GCM audio, replay window
+  src/pairing.rs            paired phones and their keys (DPAPI)
+  src/measure.rs, drain.rs  clock offset and latency stats; quiet-frame buffer drain
   src/playout.rs            packet re-ordering, recovery, concealment, jitter
   src/latency.rs            latency presets and buffer targets
   src/proto.rs              v2 wire format
@@ -246,6 +261,8 @@ desktop-rust/               Windows receiver
 android-kotlin/             Android app
   .../AudioStreamer.kt      capture loop, connection thread, reconnects
   .../PcLink.kt             USB (v1) and Wi-Fi (v2) links
+  .../Pairing.kt, Crypto.kt pairing over USB, Keystore storage, handshake and encryption
+  .../Discovery.kt          finds the PC on the network (UDP broadcast, then unicast)
   .../Capture.kt            AAudio and AudioRecord capture back ends
   .../MicForegroundService.kt
   .../MainActivity.kt       Compose UI
@@ -267,9 +284,10 @@ reply lets the phone tell a running PC app apart from an idle tunnel. See
 
 ## Roadmap
 
-Wi-Fi phase 1 (UDP, raw PCM, latency presets) is in. Next: Opus with FEC,
-encryption and pairing (QR code), automatic discovery, and automatic switching
-between USB and Wi-Fi. Raw PCM stays available as an option. See
+Wi-Fi phases 1, 2 and 4 are in: UDP with latency presets, latency
+measurement, pairing over USB with encrypted audio, and automatic discovery.
+Next: Opus with FEC, pairing by QR code, and automatic switching between USB
+and Wi-Fi. Raw PCM stays available as an option. See
 [docs/WIFI_PLAN.md](docs/WIFI_PLAN.md).
 
 ## License

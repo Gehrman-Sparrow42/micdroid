@@ -3,12 +3,14 @@
 mod adb;
 mod audio;
 mod controller;
+mod crypto;
 mod drain;
 mod dsp;
 mod icon_draw;
 mod latency;
 mod measure;
 mod net;
+mod pairing;
 mod pipeline;
 mod playout;
 mod proto;
@@ -72,7 +74,7 @@ fn main() {
 
     // --- audio engine: runs for the whole lifetime of the process
     let settings = Settings::load();
-    let shared = Arc::new(Shared::new());
+    let shared = Arc::new(Shared::new(pairing::Pairings::load()));
     settings.apply(&shared);
     let rb = HeapRb::<f32>::new((MAX_INPUT_RATE as f32 * RING_SECONDS) as usize);
     let (prod, cons) = rb.split();

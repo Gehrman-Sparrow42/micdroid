@@ -14,12 +14,22 @@ Impairments (all applied on the sending side, before the packet leaves):
   --spike-ms MS       every --spike-every seconds, hold all packets for MS ms
                       (like a Wi-Fi stall) and then release them at once;
                       --spike-count N makes it N stalls --spike-spacing ms apart
-  --duplicate P       send P % of packets twice
+  --duplicate P       send P % of packets twice (the PC drops the copies)
+  --tamper P          also send P % of packets with one byte flipped (dropped)
+  --replay P          re-send P % of packets 1 s later (dropped as replays)
   --drift-ppm PPM     phone clock runs fast (+) or slow (-)
 
 The PC's per-second report (loss, jitter, buffer target) is printed.
+
+Like the phone, it first pairs (pair_request, accepted from loopback only),
+then authenticates and encrypts the audio (needs the `cryptography` package).
+--no-pair skips pairing to check that an unpaired phone is turned away.
 """
 import argparse
+import base64
+import hashlib
+import hmac
+import os
 import heapq
 import json
 import math
@@ -30,8 +40,13 @@ import sys
 import threading
 import time
 
+from cryptography.hazmat.primitives import hashes
+from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+from cryptography.hazmat.primitives.kdf.hkdf import HKDF
+
 HEADER = struct.Struct("<BBBBIII")  # version, type, flags, codec, session, seq, sample_index
 FLAG_REDUNDANT = 1
+FLAG_ENCRYPTED = 4
 
 
 def send_msg(sock: socket.socket, msg: dict) -> None:
@@ -54,6 +69,21 @@ def recv_msg(sock: socket.socket) -> dict:
     return json.loads(recv_exact(sock, n))
 
 
+def b64(b: bytes) -> str:
+    return base64.b64encode(b).decode()
+
+
+def pair(host: str, port: int, device_id: str) -> tuple[str, bytes]:
+    """Ask the PC for a pairing key (works from loopback only)."""
+    with socket.create_connection((host, port), timeout=3) as s:
+        s.sendall(b"PMC2")
+        send_msg(s, {"t": "pair_request", "device_id": device_id, "device_name": "wifi_sender.py"})
+        m = recv_msg(s)
+    if m.get("t") != "pair":
+        raise SystemExit(f"pairing refused: {m}")
+    return m["pc_id"], base64.b64decode(m["key"])
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--host", default="127.0.0.1")
@@ -73,21 +103,40 @@ def main() -> int:
     ap.add_argument("--spike-spacing", type=float, default=200.0,
                     help="ms between the starts of stalls within one event")
     ap.add_argument("--duplicate", type=float, default=0.0)
+    ap.add_argument("--tamper", type=float, default=0.0)
+    ap.add_argument("--replay", type=float, default=0.0)
+    ap.add_argument("--device-id", default="wifi-sender-py-test")
+    ap.add_argument("--no-pair", action="store_true")
     ap.add_argument("--drift-ppm", type=float, default=0.0)
     ap.add_argument("--seed", type=int, default=1)
     ap.add_argument("--quiet", action="store_true", help="do not print PC reports")
     args = ap.parse_args()
     rng = random.Random(args.seed)
 
+    key = None if args.no_pair else pair(args.host, args.port, args.device_id)[1]
     ctl = socket.create_connection((args.host, args.port), timeout=3)
     ctl.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
     ctl.sendall(b"PMC2")
+    nonce_c = os.urandom(16)
     send_msg(ctl, {"t": "hello", "v": 2, "device_name": "wifi_sender.py", "rate": args.rate,
-                   "channels": 1, "codecs": ["pcm16"]})
+                   "channels": 1, "codecs": ["pcm16"], "device_id": args.device_id, "nonce_c": b64(nonce_c)})
+    challenge = recv_msg(ctl)
+    if challenge.get("t") != "challenge":
+        print(f"PC rejected us: {challenge}", file=sys.stderr)
+        return 1
+    if key is None:
+        raise SystemExit("PC sent a challenge to an unpaired sender")
+    nonce_s = base64.b64decode(challenge["nonce_s"])
+    transcript = (f"usbmic-v2\n{args.device_id}\n{challenge['pc_id']}\n{b64(nonce_c)}\n{b64(nonce_s)}").encode()
+    send_msg(ctl, {"t": "auth", "mac": b64(hmac.new(key, transcript + b"\ncli", hashlib.sha256).digest())})
     welcome = recv_msg(ctl)
     if welcome.get("t") != "welcome":
         print(f"PC rejected us: {welcome}", file=sys.stderr)
         return 1
+    expected = hmac.new(key, transcript + b"\nsrv", hashlib.sha256).digest()
+    if not hmac.compare_digest(base64.b64decode(welcome["mac"]), expected):
+        raise SystemExit("PC failed authentication")
+    aead = AESGCM(HKDF(hashes.SHA256(), 16, nonce_c + nonce_s, b"usbmic audio v2").derive(key))
     ctl.settimeout(None)
     session = welcome["session_id"]
     config = dict(welcome["config"])
@@ -174,7 +223,10 @@ def main() -> int:
             if config.get("redundancy") and prev_frame is not None:
                 flags |= FLAG_REDUNDANT
                 payload += struct.pack("<H", len(prev_frame)) + prev_frame
-            data = HEADER.pack(2, 1, flags, 0, session, seq & 0xFFFFFFFF, sample_index & 0xFFFFFFFF) + payload
+            flags |= FLAG_ENCRYPTED
+            header = HEADER.pack(2, 1, flags, 0, session, seq & 0xFFFFFFFF, sample_index & 0xFFFFFFFF)
+            nonce = struct.pack("<II", session, seq & 0xFFFFFFFF) + bytes(4)
+            data = header + aead.encrypt(nonce, payload, header)
             prev_frame = frame
 
             now = time.perf_counter()
@@ -201,6 +253,12 @@ def main() -> int:
                 with qlock:
                     for _ in range(copies):
                         heapq.heappush(queue, (now + delay, seq + rng.random() / 10, data))
+                    if rng.random() < args.tamper / 100:
+                        bad = bytearray(data)
+                        bad[rng.randrange(len(bad))] ^= 1 << rng.randrange(8)
+                        heapq.heappush(queue, (now + delay, seq + 0.5, bytes(bad)))
+                    if rng.random() < args.replay / 100:
+                        heapq.heappush(queue, (now + delay + 1.0, seq + 0.7, data))
                     qlock.notify()
                 sent += 1
 
