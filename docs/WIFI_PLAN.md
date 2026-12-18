@@ -685,3 +685,7 @@ H1-H6 durumu: H1 kısmen (20 dk ekran kapalı kesintisiz, gizleme %0.01; tarama 
 gizleme %0.08-0.18; kesintisiz 30 dk ekran kapalı koşu henüz yapılmadı), H2 ✓ tarama yokken (p95 69 ms), tarama kümeleri 2 dk'da bir gelirse p95 ~140 ms,
 H3 ✓ (USB ile otomatik eşleşme, IP'siz bulma), H4 ✓ (eşleşmesiz red, AES-GCM, tekrar penceresi),
 H5 ✓ (USB yolu değişmedi, v1), H6 ✓ (yukarıda).
+
+Kısa ek koşu (7 dk, ekran kapalı, Faz 6 sürümü): medyan 62 ms, p95 70 ms, en uzun boşluk 38 ms,
+gizleme %0.02. Sayaçtaki 8 underrun uygulama açılışından beri (öykünücü çalışırken dahil); bu koşuya
+ait olup olmadığı ayrılamadı. 30 dk koşusu kullanıcı isteğiyle kesildi.
