@@ -1,4 +1,4 @@
-//! User settings, persisted as JSON in %LOCALAPPDATA%\usbmic\settings.json.
+//! User settings, persisted as JSON in %LOCALAPPDATA%\micdroid\settings.json.
 
 use std::path::PathBuf;
 use std::sync::atomic::Ordering;
@@ -62,9 +62,20 @@ impl Default for Settings {
     }
 }
 
-/// %LOCALAPPDATA%\usbmic: settings, pairings and the log.
+/// %LOCALAPPDATA%\micdroid: settings, pairings and the log.
 pub fn data_dir() -> Option<PathBuf> {
-    std::env::var_os("LOCALAPPDATA").map(|d| PathBuf::from(d).join("usbmic"))
+    std::env::var_os("LOCALAPPDATA").map(|d| PathBuf::from(d).join("micdroid"))
+}
+
+/// The app was called "USB Mic" and kept its data in %LOCALAPPDATA%\\usbmic.
+/// Move that folder (settings, paired phones) once, before anything opens it.
+pub fn migrate_legacy_data_dir() {
+    let Some(new) = data_dir() else { return };
+    let old = new.with_file_name("usbmic");
+    if old.is_dir() && !new.exists() {
+        // Logging is not up yet; a failure just means starting fresh.
+        let _ = std::fs::rename(&old, &new);
+    }
 }
 
 fn path() -> Option<PathBuf> {

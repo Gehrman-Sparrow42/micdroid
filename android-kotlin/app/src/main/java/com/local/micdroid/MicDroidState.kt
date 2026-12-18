@@ -1,4 +1,4 @@
-package com.local.usbmic
+package com.local.micdroid
 
 import android.content.Context
 import android.media.MediaRecorder
@@ -57,7 +57,7 @@ enum class SourceMode(val audioSource: Int) {
  * audio thread. Controls (muted, source) are read by the audio thread on
  * every 10 ms chunk, so changes apply immediately.
  */
-object UsbMicState {
+object MicDroidState {
     val link = MutableStateFlow(Link.STOPPED)
     val level = MutableStateFlow(0f)
     val muted = MutableStateFlow(false)
@@ -83,7 +83,7 @@ object UsbMicState {
     var wantStreaming = false
         private set
 
-    private const val PREFS = "usbmic"
+    private const val PREFS = "micdroid"
 
     fun load(context: Context) {
         val p = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)

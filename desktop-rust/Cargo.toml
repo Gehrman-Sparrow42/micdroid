@@ -1,8 +1,8 @@
 [package]
-name = "usbmic"
+name = "micdroid"
 version = "0.2.0"
 edition = "2021"
-description = "Receive raw PCM from the USB Mic Android app and play it into a virtual audio cable"
+description = "Receive raw PCM from the MicDroid Android app and play it into a virtual audio cable"
 license = "MIT"
 
 [dependencies]

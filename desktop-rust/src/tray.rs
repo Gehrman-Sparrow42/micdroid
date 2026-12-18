@@ -78,7 +78,7 @@ pub fn spawn(ctl: Arc<Controller>) {
 
 fn run(ctl: Arc<Controller>) -> anyhow::Result<()> {
     let settings = ctl.settings();
-    let open = MenuItem::new("Open USB Mic", true, None);
+    let open = MenuItem::new("Open MicDroid", true, None);
     let mute = CheckMenuItem::new("Mute", true, settings.muted, None);
     let autostart = CheckMenuItem::new("Start with Windows", true, settings.autostart, None);
     let quit = MenuItem::new("Quit", true, None);
@@ -150,7 +150,7 @@ fn run(ctl: Arc<Controller>) -> anyhow::Result<()> {
 
 fn tooltip(text: &str) -> String {
     // Windows truncates tray tooltips at 127 characters.
-    let mut t = format!("USB Mic - {text}");
+    let mut t = format!("MicDroid - {text}");
     if t.chars().count() > 127 {
         t = t.chars().take(124).collect::<String>() + "...";
     }

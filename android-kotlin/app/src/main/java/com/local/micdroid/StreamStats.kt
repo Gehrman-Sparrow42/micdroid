@@ -1,4 +1,4 @@
-package com.local.usbmic
+package com.local.micdroid
 
 /**
  * Timing statistics for the capture loop, reported every [windowMs].

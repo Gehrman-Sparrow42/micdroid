@@ -45,7 +45,7 @@ aynı anda miksleme, PC → telefon ses (kulaklık modu).
 ## 3. Mimari
 
 ```
-Android                                                 Windows (usbmic.exe)
+Android                                                 Windows (micdroid.exe)
 ┌───────────────────────────────┐                      ┌──────────────────────────────────────┐
 │ Capture (AAudio/AudioRecord)  │                      │ ControlServer (TCP :5000)            │
 │   │ 10 ms, 48 kHz mono i16    │   TCP kontrol (JSON) │   auth, config, raporlar, ping       │
@@ -59,7 +59,7 @@ Android                                                 Windows (usbmic.exe)
 │   └─ TcpTransport (USB, adb)  │                      │ (mevcut) ring → DriftResampler       │
 │ ConnectionManager             │                      │   → Gate/Limiter → cpal → VB-Cable   │
 │   USB öncelikli, Wi-Fi yedek  │                      │                                      │
-│ Discovery (NsdManager)        │◄──── mDNS ──────────│ Discovery (mdns-sd, _usbmic._tcp)    │
+│ Discovery (NsdManager)        │◄──── mDNS ──────────│ Discovery (mdns-sd, _micdroid._tcp)    │
 │ WifiLock LOW_LATENCY          │                      │ PairingStore (DPAPI)                 │
 └───────────────────────────────┘                      └──────────────────────────────────────┘
 ```
@@ -92,8 +92,8 @@ PC → Telefon   {"t":"welcome","mac":"<HMAC-SHA256(K, transcript||'srv')>",
                 "config":{"codec":"opus","bitrate":96000,"fec":true,"frame_ms":10}}
 ```
 
-- `transcript = "usbmic-v2" || device_id || pc_id || nonce_c || nonce_s`
-- **Oturum anahtarı:** `k_audio = HKDF-SHA256(ikm=K, salt=nonce_c||nonce_s, info="usbmic audio v2")[0..16]`
+- `transcript = "micdroid-v2" || device_id || pc_id || nonce_c || nonce_s`
+- **Oturum anahtarı:** `k_audio = HKDF-SHA256(ikm=K, salt=nonce_c||nonce_s, info="micdroid audio v2")[0..16]`
 - Karşılıklı kimlik doğrulama: telefon PC'nin `mac`'ini de doğrular (sahte PC'ye ses gitmez).
 - Eşleşmemiş cihaz **sadece USB'den** (peer `127.0.0.1` ve adb tüneli aktifken) eşleştirme
   isteyebilir: `{"t":"pair_request"}` → PC `{"t":"pair","key":"<32B b64>","pc_id":…}`.
@@ -140,7 +140,7 @@ Offset  Boyut  Alan            Not
 
 ### 4.3 Keşif (mDNS)
 
-- PC: `_usbmic._tcp.local.` servisini duyurur; TXT: `id=<pc_id>`, `v=2`, `name=BERKAYPC`, `udp=5001`.
+- PC: `_micdroid._tcp.local.` servisini duyurur; TXT: `id=<pc_id>`, `v=2`, `name=BERKAYPC`, `udp=5001`.
 - Telefon: `NsdManager` ile arar, **eşleştiği `pc_id`'yi** bulunca bağlanır.
 - Yedekler (sırayla): son bilinen IP'ler → kullanıcı tarafından girilmiş IP → (USB varsa) adb tüneli.
 - PC'nin birden fazla ağ arabirimi varsa (VPN/Tailscale/Hyper-V) yalnızca özel LAN arabirimlerinden duyurulur.
@@ -149,7 +149,7 @@ Offset  Boyut  Alan            Not
 
 1. **USB ile (birincil, sıfır arayüz):** Telefon USB'den bağlıyken eşleşme yoksa otomatik
    `pair_request`. PC 32 baytlık rastgele `K` üretir, ikisi de saklar. Kullanıcı hiçbir şey yapmaz.
-2. **QR ile (ilk sürümde var):** PC penceresinde "Telefon eşle" → QR: `usbmic://pair?pc=<id>&h=<ip1,ip2>&p=5000&k=<K b64url>&exp=<unix>`.
+2. **QR ile (ilk sürümde var):** PC penceresinde "Telefon eşle" → QR: `micdroid://pair?pc=<id>&h=<ip1,ip2>&p=5000&k=<K b64url>&exp=<unix>`.
    QR 2 dk geçerli, tek kullanımlık. Telefon CameraX + zxing-core ile okur (Play Services gerekmez).
 - Saklama: PC'de `settings.json` içinde **Windows DPAPI** ile şifreli; telefonda Android
   Keystore'daki bir AES anahtarıyla şifrelenmiş `SharedPreferences`.
@@ -298,7 +298,7 @@ Kripto kütüphaneleri: Rust `aes-gcm`, `hkdf`, `hmac`, `sha2`, `rand`; Android 
 |---|---|---|
 | **Android yerel ağ izni** (yeni Android sürümlerinde LAN erişimi izin isteyebilir; targetSdk 37) | Bağlantı sessizce başarısız | Faz 1'de doğrula; gerekiyorsa izin akışını "Başlat" öncesine ekle |
 | Windows ağ profili "Ortak" | Gelen UDP/TCP engellenir | UI'da uyarı + "Özel yap" yönergesi; kurulumda güvenlik duvarı kuralı (yalnızca Özel profil) |
-| Windows Güvenlik Duvarı | İlk açılışta istem | `install-desktop.bat`: `netsh advfirewall … profile=private program=…usbmic.exe` (UAC) |
+| Windows Güvenlik Duvarı | İlk açılışta istem | `install-desktop.bat`: `netsh advfirewall … profile=private program=…micdroid.exe` (UAC) |
 | Misafir ağı / AP izolasyonu | Cihazlar birbirini göremez | Teşhis mesajı: "PC bulunamadı — aynı ağda mısınız, misafir ağı mı?" |
 | Router mDNS'i engeller | Keşif başarısız | Son IP + manuel IP yedeği |
 | PC de Wi-Fi'da | İki kablosuz atlama, gecikme ↑ | Öneri: PC kablolu; UI'da bağlantı türü bilgisi |
@@ -339,7 +339,7 @@ Opus bağlaması (Faz 3).
 | `…/net/ControlClient.kt` | yeni | Kontrol TCP, auth, ping/pong, report → encoder config |
 | `…/net/UdpTransport.kt` / `TcpTransport.kt` | yeni | `Transport` arayüzü; DSCP EF; `network.bindSocket` |
 | `…/net/ConnectionManager.kt` | yeni | §5 durum makinesi, Wi-Fi kilidi |
-| `…/net/Discovery.kt` | yeni | NsdManager ile `_usbmic._tcp` |
+| `…/net/Discovery.kt` | yeni | NsdManager ile `_micdroid._tcp` |
 | `…/pairing/PairingStore.kt` | yeni | Keystore ile şifreli saklama |
 | `…/pairing/QrScanActivity.kt` | yeni | CameraX + zxing-core |
 | `…/codec/OpusEncoder.kt` + `cpp/opus_jni.c` | yeni | libopus JNI |
@@ -487,8 +487,8 @@ Wi-Fi kilidi, DSCP EF ve `bindSocket` Faz 1'de gelmişti. Bu fazda eklenenler:
   tamponu dahil değil. PC arayüzünde "Latency (estimate)", telefonda durum kartında.
 - **Paket arası boşluk:** oturum boyu 1 ms'lik histogram; her 60 sn'de ve oturum
   sonunda logda p99 / max / 40 ms üstü sayısı ve tek yön gecikme yüzdelikleri
-  (`%LOCALAPPDATA%\usbmic\usbmic.log`, "wifi so far" / "wifi session").
-  Arayüzde son 10 sn'nin en uzun boşluğu. `RUST_LOG=usbmic::net=debug` ile her
+  (`%LOCALAPPDATA%\micdroid\micdroid.log`, "wifi so far" / "wifi session").
+  Arayüzde son 10 sn'nin en uzun boşluğu. `RUST_LOG=micdroid::net=debug` ile her
   40 ms üstü boşluk, son ping'e göre zamanıyla loglanır.
 - Eski telefon uygulaması (alanlar yok) çalışmaya devam eder; gecikme "unknown" görünür.
 

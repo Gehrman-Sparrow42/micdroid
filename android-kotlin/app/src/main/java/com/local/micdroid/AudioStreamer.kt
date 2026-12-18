@@ -1,4 +1,4 @@
-package com.local.usbmic
+package com.local.micdroid
 
 import android.content.BroadcastReceiver
 import android.content.Context
@@ -47,8 +47,8 @@ class AudioStreamer(private val context: Context) {
         if (running) return
         running = true
         ContextCompat.registerReceiver(context, usbState, IntentFilter(ACTION_USB_STATE), ContextCompat.RECEIVER_NOT_EXPORTED)
-        thread = Thread(::run, "usbmic-audio").apply { start() }
-        connector = Thread(::connectLoop, "usbmic-connect").apply { start() }
+        thread = Thread(::run, "micdroid-audio").apply { start() }
+        connector = Thread(::connectLoop, "micdroid-connect").apply { start() }
     }
 
     fun stop() {
@@ -61,8 +61,8 @@ class AudioStreamer(private val context: Context) {
         thread = null
         connector = null
         link = null
-        UsbMicState.netReport.value = null
-        UsbMicState.link.value = Link.STOPPED
+        MicDroidState.netReport.value = null
+        MicDroidState.link.value = Link.STOPPED
     }
 
     /**
@@ -78,7 +78,7 @@ class AudioStreamer(private val context: Context) {
         var wifiFailures = 0
         var nextWifiTry = 0L
         while (running) {
-            val want = UsbMicState.connection.value to UsbMicState.pcHost.value.trim()
+            val want = MicDroidState.connection.value to MicDroidState.pcHost.value.trim()
             val current = link
             if (current != null && current.alive && want == params) {
                 val now = SystemClock.elapsedRealtime()
@@ -98,10 +98,10 @@ class AudioStreamer(private val context: Context) {
             if (current != null) {
                 current.close()
                 link = null
-                UsbMicState.transport.value = null
+                MicDroidState.transport.value = null
                 if (!current.alive && want == params) Log.i(TAG, "PC connection lost")
             }
-            if (UsbMicState.link.value != Link.MIC_ERROR) UsbMicState.link.value = Link.CONNECTING
+            if (MicDroidState.link.value != Link.MIC_ERROR) MicDroidState.link.value = Link.CONNECTING
             if (want != params) {
                 wifiFailures = 0
                 nextWifiTry = 0L
@@ -119,14 +119,14 @@ class AudioStreamer(private val context: Context) {
                     } else {
                         // Each failed Wi-Fi attempt may include a discovery sweep:
                         // back off (1, 2, 4, 8 s) while USB is still tried every second.
-                        if (SystemClock.elapsedRealtime() < nextWifiTry) throw IOException(UsbMicState.errorMessage.value ?: "")
+                        if (SystemClock.elapsedRealtime() < nextWifiTry) throw IOException(MicDroidState.errorMessage.value ?: "")
                         try {
                             val (w, host) = connectWifi(want.second)
                             wifiFailures = 0
                             if (host != want.second) {
                                 // Found by discovery: remember it as the address to try first.
-                                UsbMicState.pcHost.value = host
-                                UsbMicState.save(context)
+                                MicDroidState.pcHost.value = host
+                                MicDroidState.save(context)
                                 params = want.first to host
                             }
                             w
@@ -147,26 +147,26 @@ class AudioStreamer(private val context: Context) {
                 nextWifiTry = 0L
                 Log.i(TAG, "connected to PC: ${l.description}")
             } catch (e: IOException) {
-                if (UsbMicState.link.value != Link.MIC_ERROR) {
-                    UsbMicState.link.value = Link.NO_PC
+                if (MicDroidState.link.value != Link.MIC_ERROR) {
+                    MicDroidState.link.value = Link.NO_PC
                     // Wi-Fi errors are worth showing (wrong address, firewall);
                     // USB "connection refused" just means no tunnel yet.
-                    UsbMicState.errorMessage.value =
+                    MicDroidState.errorMessage.value =
                         if (want.first != Connection.USB) e.message?.ifEmpty { null } else null
                 }
                 if (!sleep(RETRY_MS)) break
             }
         }
-        UsbMicState.transport.value = null
+        MicDroidState.transport.value = null
     }
 
     /** Make [l] the link the audio thread sends to. */
     private fun use(l: PcLink) {
         freshLink = true
         link = l
-        UsbMicState.transport.value = if (l is WifiLink) Connection.WIFI else Connection.USB
-        UsbMicState.errorMessage.value = null
-        if (UsbMicState.link.value != Link.MIC_ERROR) UsbMicState.link.value = Link.STREAMING
+        MicDroidState.transport.value = if (l is WifiLink) Connection.WIFI else Connection.USB
+        MicDroidState.errorMessage.value = null
+        if (MicDroidState.link.value != Link.MIC_ERROR) MicDroidState.link.value = Link.STREAMING
     }
 
     /** USB link; pairs on the side once if the phone has no pairing, so Wi-Fi works later without a cable. */
@@ -238,7 +238,7 @@ class AudioStreamer(private val context: Context) {
 
         try {
             while (running) {
-                val wantSource = UsbMicState.source.value
+                val wantSource = MicDroidState.source.value
                 if (capture == null || captureSource != wantSource) {
                     capture?.close()
                     capture = null
@@ -248,14 +248,14 @@ class AudioStreamer(private val context: Context) {
                         captureSource = wantSource
                         stats = StreamStats(c.bufferFrames)
                         Log.i(TAG, "recording: ${c.description}")
-                        if (UsbMicState.link.value == Link.MIC_ERROR) {
-                            UsbMicState.errorMessage.value = null
-                            UsbMicState.link.value = if (link?.alive == true) Link.STREAMING else Link.CONNECTING
+                        if (MicDroidState.link.value == Link.MIC_ERROR) {
+                            MicDroidState.errorMessage.value = null
+                            MicDroidState.link.value = if (link?.alive == true) Link.STREAMING else Link.CONNECTING
                         }
                     } catch (e: Exception) {
                         Log.e(TAG, "cannot open mic", e)
-                        UsbMicState.errorMessage.value = e.message ?: e.toString()
-                        UsbMicState.link.value = Link.MIC_ERROR
+                        MicDroidState.errorMessage.value = e.message ?: e.toString()
+                        MicDroidState.link.value = Link.MIC_ERROR
                         SystemClock.sleep(RETRY_MS)
                         continue
                     }
@@ -297,8 +297,8 @@ class AudioStreamer(private val context: Context) {
                 // Level meter (published ~20x per second).
                 levelPeak = maxOf(levelPeak, Protocol.peak(pcm, n))
                 if (now - lastLevelAt >= 50) {
-                    UsbMicState.level.value = levelPeak
-                    UsbMicState.bytesSent.value = sent
+                    MicDroidState.level.value = levelPeak
+                    MicDroidState.bytesSent.value = sent
                     levelPeak = 0f
                     lastLevelAt = now
                 }
@@ -307,7 +307,7 @@ class AudioStreamer(private val context: Context) {
                 if (!l.alive) continue
                 try {
                     val t0 = SystemClock.elapsedRealtime()
-                    l.send(pcm, n, UsbMicState.muted.value)
+                    l.send(pcm, n, MicDroidState.muted.value)
                     stats?.onWrite(SystemClock.elapsedRealtime() - t0)
                     sent += n * 2
                 } catch (e: IOException) {
@@ -317,15 +317,15 @@ class AudioStreamer(private val context: Context) {
             }
         } finally {
             capture?.close()
-            UsbMicState.level.value = 0f
-            UsbMicState.netReport.value = null
-            UsbMicState.link.value = Link.STOPPED
+            MicDroidState.level.value = 0f
+            MicDroidState.netReport.value = null
+            MicDroidState.link.value = Link.STOPPED
         }
     }
 
     companion object {
         const val SAMPLE_RATE = 48_000
-        private const val TAG = "UsbMic"
+        private const val TAG = "MicDroid"
         private const val RETRY_MS = 1000L
         /** How often [Connection.AUTO] checks for the cable while on Wi-Fi. */
         private const val USB_PROBE_MS = 3000L

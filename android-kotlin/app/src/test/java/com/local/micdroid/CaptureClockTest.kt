@@ -1,4 +1,4 @@
-package com.local.usbmic
+package com.local.micdroid
 
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull

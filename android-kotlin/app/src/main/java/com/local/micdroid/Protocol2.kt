@@ -1,4 +1,4 @@
-package com.local.usbmic
+package com.local.micdroid
 
 import java.io.DataInputStream
 import java.io.IOException

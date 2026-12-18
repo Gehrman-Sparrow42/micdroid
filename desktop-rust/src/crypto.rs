@@ -4,11 +4,11 @@
 //! the phone pairs over USB). Each Wi-Fi session:
 //!
 //! - both sides send a fresh 16-byte nonce; the transcript is
-//!   `usbmic-v2\n<device_id>\n<pc_id>\n<nonce_c b64>\n<nonce_s b64>`;
+//!   `micdroid-v2\n<device_id>\n<pc_id>\n<nonce_c b64>\n<nonce_s b64>`;
 //! - the phone proves it knows `K` with `HMAC-SHA256(K, transcript + "\ncli")`,
 //!   the PC with `HMAC-SHA256(K, transcript + "\nsrv")`;
 //! - audio is AES-128-GCM with the session key
-//!   `HKDF-SHA256(ikm = K, salt = nonce_c || nonce_s, info = "usbmic audio v2")`,
+//!   `HKDF-SHA256(ikm = K, salt = nonce_c || nonce_s, info = "micdroid audio v2")`,
 //!   the 16-byte packet header as associated data, and the nonce
 //!   `session_id LE || seq LE || 0u32`. The key is new every session, so a
 //!   sequence number is never reused under one key.
@@ -61,7 +61,7 @@ pub fn valid_id(id: &str) -> bool {
 }
 
 pub fn transcript(device_id: &str, pc_id: &str, nonce_c: &[u8], nonce_s: &[u8]) -> String {
-    format!("usbmic-v2\n{device_id}\n{pc_id}\n{}\n{}", b64(nonce_c), b64(nonce_s))
+    format!("micdroid-v2\n{device_id}\n{pc_id}\n{}\n{}", b64(nonce_c), b64(nonce_s))
 }
 
 /// Who is proving it knows the key: different labels, so a MAC can never be
@@ -103,7 +103,7 @@ pub fn audio_key(key: &[u8; KEY_LEN], nonce_c: &[u8], nonce_s: &[u8]) -> [u8; 16
     salt.extend_from_slice(nonce_s);
     let hk = hkdf::Hkdf::<Sha256>::new(Some(&salt), key);
     let mut out = [0u8; 16];
-    hk.expand(b"usbmic audio v2", &mut out).expect("16 bytes is a valid HKDF length");
+    hk.expand(b"micdroid audio v2", &mut out).expect("16 bytes is a valid HKDF length");
     out
 }
 
@@ -206,10 +206,10 @@ mod tests {
     fn known_answers() {
         let k: [u8; KEY_LEN] = std::array::from_fn(|i| i as u8);
         let t = transcript("phone-0001", "pc-00000001", &[1; 16], &[2; 16]);
-        assert_eq!(hex(&mac(&k, &t, Role::Phone)), "c78070f3b50ef096f60fac28cf78ea839b5ca4b3ae16d95232d84521539c0533");
-        assert_eq!(hex(&mac(&k, &t, Role::Pc)), "5f0178a5b7ee4ba5ae7df8c452e6bd9c79ef4be8b3699a260c99502ce01d89dc");
+        assert_eq!(hex(&mac(&k, &t, Role::Phone)), "5b537e89c9f3f6a2b688e384f96e208b6c30efde6815b30bcee92723bc543d96");
+        assert_eq!(hex(&mac(&k, &t, Role::Pc)), "a9f110df05d228e085291929b46d43d9630c7a2099f1186c8d6c10d4c2c1469e");
         let ak = audio_key(&k, &[1; 16], &[2; 16]);
-        assert_eq!(hex(&ak), "dce2c7392313cba990408d05c63fdfbb");
+        assert_eq!(hex(&ak), "1a2521112964de15df5c73b98b625a71");
         let mut header = vec![2u8, 1, 4, 0];
         for v in [0x04030201u32, 5, 2400] {
             header.extend_from_slice(&v.to_le_bytes());
@@ -217,7 +217,7 @@ mod tests {
         let mut body = b"\x04\x00abcd".to_vec();
         let tag = AudioCipher::new(&ak).seal(0x04030201, 5, &header, &mut body);
         body.extend_from_slice(&tag);
-        assert_eq!(hex(&body), "f30305581e68f789ffb4f1061802a71eebf1487acf58");
+        assert_eq!(hex(&body), "faa9ee0f61d10f6c25cedef40624ee0653ee30800714");
     }
 
     fn hex(b: &[u8]) -> String {

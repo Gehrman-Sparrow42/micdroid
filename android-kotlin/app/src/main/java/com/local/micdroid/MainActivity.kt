@@ -1,4 +1,4 @@
-package com.local.usbmic
+package com.local.micdroid
 
 import android.Manifest
 import android.annotation.SuppressLint
@@ -74,13 +74,13 @@ import kotlin.math.log10
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        UsbMicState.load(this)
+        MicDroidState.load(this)
         // Only for a fresh launch: when the system recreates the activity
         // (e.g. after the process was killed) the original launch intent is
         // replayed and must not act again.
         if (savedInstanceState == null) handleIntent(intent)
         enableEdgeToEdge()
-        setContent { UsbMicTheme { UsbMicScreen() } }
+        setContent { MicDroidTheme { MicDroidScreen() } }
     }
 
     override fun onResume() {
@@ -89,11 +89,11 @@ class MainActivity : ComponentActivity() {
         // vendor task killer): pick up where the user left off. A microphone
         // foreground service may only start while the app is visible, which
         // is why this happens here rather than in the background.
-        if (UsbMicState.wantStreaming && UsbMicState.link.value == Link.STOPPED &&
+        if (MicDroidState.wantStreaming && MicDroidState.link.value == Link.STOPPED &&
             ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) ==
             PackageManager.PERMISSION_GRANTED
         ) {
-            Log.i("UsbMic", "resuming stream after the process was restarted")
+            Log.i("MicDroid", "resuming stream after the process was restarted")
             MicForegroundService.start(this)
         }
     }
@@ -105,8 +105,8 @@ class MainActivity : ComponentActivity() {
 
     /**
      * Optional extras, handy from a PC shortcut or adb:
-     *   adb shell am start -n com.local.usbmic/.MainActivity --es source VOICE --ez start true
-     *   adb shell am start -n com.local.usbmic/.MainActivity --es connection WIFI --es host 192.168.1.20
+     *   adb shell am start -n com.local.micdroid/.MainActivity --es source VOICE --ez start true
+     *   adb shell am start -n com.local.micdroid/.MainActivity --es connection WIFI --es host 192.168.1.20
      * `source` = VOICE | MIC | RAW, `connection` = AUTO | USB | WIFI, `host` = PC
      * address for Wi-Fi, `start` = true to start streaming (only if the
      * microphone permission was already granted).
@@ -115,18 +115,18 @@ class MainActivity : ComponentActivity() {
         intent ?: return
         intent.getStringExtra(EXTRA_CONNECTION)?.let { name ->
             Connection.entries.firstOrNull { it.name.equals(name, ignoreCase = true) }?.let {
-                UsbMicState.connection.value = it
-                UsbMicState.save(this)
+                MicDroidState.connection.value = it
+                MicDroidState.save(this)
             }
         }
         intent.getStringExtra(EXTRA_HOST)?.let {
-            UsbMicState.pcHost.value = it.trim()
-            UsbMicState.save(this)
+            MicDroidState.pcHost.value = it.trim()
+            MicDroidState.save(this)
         }
         intent.getStringExtra(EXTRA_SOURCE)?.let { name ->
             SourceMode.entries.firstOrNull { it.name.equals(name, ignoreCase = true) }?.let {
-                UsbMicState.source.value = it
-                UsbMicState.save(this)
+                MicDroidState.source.value = it
+                MicDroidState.save(this)
             }
         }
         if (intent.getBooleanExtra(EXTRA_START, false) &&
@@ -149,7 +149,7 @@ class MainActivity : ComponentActivity() {
 }
 
 @Composable
-private fun UsbMicTheme(content: @Composable () -> Unit) {
+private fun MicDroidTheme(content: @Composable () -> Unit) {
     val dark = isSystemInDarkTheme()
     val ctx = LocalContext.current
     val scheme = when {
@@ -167,18 +167,18 @@ private val RED = Color(0xFFDC463C)
 
 @SuppressLint("BatteryLife")
 @Composable
-private fun UsbMicScreen() {
+private fun MicDroidScreen() {
     val ctx = LocalContext.current
-    val link by UsbMicState.link.collectAsStateWithLifecycle()
-    val level by UsbMicState.level.collectAsStateWithLifecycle()
-    val muted by UsbMicState.muted.collectAsStateWithLifecycle()
-    val source by UsbMicState.source.collectAsStateWithLifecycle()
-    val error by UsbMicState.errorMessage.collectAsStateWithLifecycle()
-    val connection by UsbMicState.connection.collectAsStateWithLifecycle()
-    val pcHost by UsbMicState.pcHost.collectAsStateWithLifecycle()
-    val report by UsbMicState.netReport.collectAsStateWithLifecycle()
-    val wifiMhz by UsbMicState.wifiMhz.collectAsStateWithLifecycle()
-    val transport by UsbMicState.transport.collectAsStateWithLifecycle()
+    val link by MicDroidState.link.collectAsStateWithLifecycle()
+    val level by MicDroidState.level.collectAsStateWithLifecycle()
+    val muted by MicDroidState.muted.collectAsStateWithLifecycle()
+    val source by MicDroidState.source.collectAsStateWithLifecycle()
+    val error by MicDroidState.errorMessage.collectAsStateWithLifecycle()
+    val connection by MicDroidState.connection.collectAsStateWithLifecycle()
+    val pcHost by MicDroidState.pcHost.collectAsStateWithLifecycle()
+    val report by MicDroidState.netReport.collectAsStateWithLifecycle()
+    val wifiMhz by MicDroidState.wifiMhz.collectAsStateWithLifecycle()
+    val transport by MicDroidState.transport.collectAsStateWithLifecycle()
     val running = link != Link.STOPPED
     var localNetworkDenied by remember { mutableStateOf(false) }
 
@@ -210,7 +210,7 @@ private fun UsbMicScreen() {
         val needed = buildList {
             add(Manifest.permission.RECORD_AUDIO)
             if (Build.VERSION.SDK_INT >= 33) add(Manifest.permission.POST_NOTIFICATIONS)
-            if (Build.VERSION.SDK_INT >= 37 && UsbMicState.connection.value != Connection.USB) {
+            if (Build.VERSION.SDK_INT >= 37 && MicDroidState.connection.value != Connection.USB) {
                 add(MainActivity.PERMISSION_LOCAL_NETWORK)
             }
         }.filter { ContextCompat.checkSelfPermission(ctx, it) != PackageManager.PERMISSION_GRANTED }
@@ -265,8 +265,8 @@ private fun UsbMicScreen() {
             ) {
                 Text(stringResource(R.string.mute), fontSize = 18.sp)
                 Switch(checked = muted, onCheckedChange = {
-                    UsbMicState.muted.value = it
-                    UsbMicState.save(ctx)
+                    MicDroidState.muted.value = it
+                    MicDroidState.save(ctx)
                 })
             }
 
@@ -278,8 +278,8 @@ private fun UsbMicScreen() {
                         SegmentedButton(
                             selected = connection == mode,
                             onClick = {
-                                UsbMicState.connection.value = mode
-                                UsbMicState.save(ctx)
+                                MicDroidState.connection.value = mode
+                                MicDroidState.save(ctx)
                             },
                             shape = SegmentedButtonDefaults.itemShape(i, modes.size),
                         ) {
@@ -306,8 +306,8 @@ private fun UsbMicScreen() {
                     OutlinedTextField(
                         value = pcHost,
                         onValueChange = {
-                            UsbMicState.pcHost.value = it.trim()
-                            UsbMicState.save(ctx)
+                            MicDroidState.pcHost.value = it.trim()
+                            MicDroidState.save(ctx)
                         },
                         label = { Text(stringResource(R.string.pc_address)) },
                         supportingText = { Text(stringResource(R.string.pc_address_hint)) },
@@ -326,8 +326,8 @@ private fun UsbMicScreen() {
                         SegmentedButton(
                             selected = source == mode,
                             onClick = {
-                                UsbMicState.source.value = mode
-                                UsbMicState.save(ctx)
+                                MicDroidState.source.value = mode
+                                MicDroidState.save(ctx)
                             },
                             shape = SegmentedButtonDefaults.itemShape(i, modes.size),
                         ) { Text(stringResource(sourceLabel(mode))) }

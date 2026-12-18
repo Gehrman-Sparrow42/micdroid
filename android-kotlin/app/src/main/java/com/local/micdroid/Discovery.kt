@@ -1,4 +1,4 @@
-package com.local.usbmic
+package com.local.micdroid
 
 import android.content.Context
 import android.net.ConnectivityManager
@@ -22,7 +22,7 @@ import java.net.SocketTimeoutException
  * goes to every address of the subnet as unicast (at most 1024 of them).
  */
 object Discovery {
-    private const val TAG = "UsbMic"
+    private const val TAG = "MicDroid"
     private val MAGIC = "PMD2".toByteArray(Charsets.US_ASCII)
     private const val LISTEN_MS = 700
     private const val ROUNDS = 2

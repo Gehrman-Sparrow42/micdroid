@@ -27,10 +27,12 @@ fn wide(s: &str) -> Vec<u16> {
 // ---------------------------------------------------------------- autostart
 
 const RUN_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
-const RUN_VALUE: &str = "USB Mic";
+const RUN_VALUE: &str = "MicDroid";
+/// Entry written by versions released as "USB Mic".
+const LEGACY_RUN_VALUE: &str = "USB Mic";
 
 fn autostart_command() -> Result<String> {
-    let exe = std::env::current_exe().context("locating usbmic.exe")?;
+    let exe = std::env::current_exe().context("locating micdroid.exe")?;
     Ok(format!("\"{}\" --background", exe.display()))
 }
 
@@ -39,6 +41,7 @@ pub fn set_autostart(enabled: bool) -> Result<()> {
     let (key, _) = RegKey::predef(HKEY_CURRENT_USER)
         .create_subkey(RUN_KEY)
         .context("opening the Run registry key")?;
+    let _ = key.delete_value(LEGACY_RUN_VALUE);
     if enabled {
         key.set_value(RUN_VALUE, &autostart_command()?)
             .context("writing the Run registry value")?;
@@ -54,8 +57,8 @@ pub fn set_autostart(enabled: bool) -> Result<()> {
 
 // ---------------------------------------------------------- single instance
 
-const MUTEX_NAME: &str = "Local\\UsbMic.SingleInstance";
-const SHOW_EVENT_NAME: &str = "Local\\UsbMic.ShowWindow";
+const MUTEX_NAME: &str = "Local\\MicDroid.SingleInstance";
+const SHOW_EVENT_NAME: &str = "Local\\MicDroid.ShowWindow";
 
 /// Held for the lifetime of the process.
 pub struct InstanceGuard {
@@ -67,7 +70,7 @@ pub struct InstanceGuard {
 unsafe impl Send for InstanceGuard {}
 unsafe impl Sync for InstanceGuard {}
 
-/// Returns None if another USB Mic process is already running.
+/// Returns None if another MicDroid process is already running.
 pub fn acquire_instance() -> Option<InstanceGuard> {
     unsafe {
         let mutex = CreateMutexW(std::ptr::null(), 0, wide(MUTEX_NAME).as_ptr());

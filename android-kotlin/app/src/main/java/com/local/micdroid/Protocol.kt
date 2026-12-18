@@ -1,4 +1,4 @@
-package com.local.usbmic
+package com.local.micdroid
 
 import java.nio.ByteBuffer
 import java.nio.ByteOrder

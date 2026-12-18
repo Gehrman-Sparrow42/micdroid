@@ -79,17 +79,17 @@ connection, sends `PMC2` and `{"t":"pair_request","device_id","device_name"}`,
 and gets `{"t":"pair","pc_id","pc_name","key":"<32 bytes, base64>"}`. The PC
 accepts pairing requests only from loopback addresses (the adb tunnel or a
 local tool) and replaces any older key of that device. It stores keys
-encrypted with Windows DPAPI (`%LOCALAPPDATA%\usbmic\pairings.json`); the
+encrypted with Windows DPAPI (`%LOCALAPPDATA%\micdroid\pairings.json`); the
 phone encrypts them with a key in the Android Keystore.
 
 With the pairing key `K` and
-`transcript = "usbmic-v2\n" + device_id + "\n" + pc_id + "\n" + b64(nonce_c) + "\n" + b64(nonce_s)`:
+`transcript = "micdroid-v2\n" + device_id + "\n" + pc_id + "\n" + b64(nonce_c) + "\n" + b64(nonce_s)`:
 
 - `auth.mac = HMAC-SHA256(K, transcript + "\ncli")`: the phone knows `K`.
 - `welcome.mac = HMAC-SHA256(K, transcript + "\nsrv")`: the PC knows `K`.
   The phone sends no audio before checking it.
 - Session audio key: `HKDF-SHA256(ikm = K, salt = nonce_c || nonce_s,
-  info = "usbmic audio v2")`, 16 bytes.
+  info = "micdroid audio v2")`, 16 bytes.
 
 A hello from an unknown device, or a wrong MAC, gets `reject` with code
 `not_paired`; the phone then tries to pair over USB and otherwise tells the

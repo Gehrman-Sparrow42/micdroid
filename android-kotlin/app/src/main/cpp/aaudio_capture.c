@@ -11,7 +11,7 @@
 #include <stdint.h>
 #include <stdlib.h>
 
-#define TAG "UsbMicNative"
+#define TAG "MicDroidNative"
 #define LOGI(...) __android_log_print(ANDROID_LOG_INFO, TAG, __VA_ARGS__)
 #define LOGW(...) __android_log_print(ANDROID_LOG_WARN, TAG, __VA_ARGS__)
 
@@ -38,7 +38,7 @@ static AAudioStream *open_stream(int32_t preset, int32_t rate, aaudio_sharing_mo
 // sample rate, channel count, sharing mode, performance mode, frames per
 // burst, buffer capacity; or the AAudio error code in info[0] on failure.
 JNIEXPORT jlong JNICALL
-Java_com_local_usbmic_AAudioCapture_nativeOpen(JNIEnv *env, jclass cls, jint preset, jint rate,
+Java_com_local_micdroid_AAudioCapture_nativeOpen(JNIEnv *env, jclass cls, jint preset, jint rate,
                                                jintArray info) {
     (void) cls;
     aaudio_result_t err;
@@ -84,7 +84,7 @@ Java_com_local_usbmic_AAudioCapture_nativeOpen(JNIEnv *env, jclass cls, jint pre
 // Blocking read of up to `frames` frames (timeout 500 ms). Returns frames
 // read, or a negative AAudio error.
 JNIEXPORT jint JNICALL
-Java_com_local_usbmic_AAudioCapture_nativeRead(JNIEnv *env, jclass cls, jlong handle,
+Java_com_local_micdroid_AAudioCapture_nativeRead(JNIEnv *env, jclass cls, jlong handle,
                                                jshortArray buf, jint frames) {
     (void) cls;
     AAudioStream *s = (AAudioStream *) (intptr_t) handle;
@@ -98,7 +98,7 @@ Java_com_local_usbmic_AAudioCapture_nativeRead(JNIEnv *env, jclass cls, jlong ha
 // Non-blocking read: returns whatever is available right now (>= 0) or a
 // negative AAudio error.
 JNIEXPORT jint JNICALL
-Java_com_local_usbmic_AAudioCapture_nativeReadNow(JNIEnv *env, jclass cls, jlong handle,
+Java_com_local_micdroid_AAudioCapture_nativeReadNow(JNIEnv *env, jclass cls, jlong handle,
                                                   jshortArray buf, jint frames) {
     (void) cls;
     AAudioStream *s = (AAudioStream *) (intptr_t) handle;
@@ -111,21 +111,21 @@ Java_com_local_usbmic_AAudioCapture_nativeReadNow(JNIEnv *env, jclass cls, jlong
 
 // Frames captured by the device so far (for overrun diagnostics); -1 if unknown.
 JNIEXPORT jlong JNICALL
-Java_com_local_usbmic_AAudioCapture_nativeFramesWritten(JNIEnv *env, jclass cls, jlong handle) {
+Java_com_local_micdroid_AAudioCapture_nativeFramesWritten(JNIEnv *env, jclass cls, jlong handle) {
     (void) env;
     (void) cls;
     return AAudioStream_getFramesWritten((AAudioStream *) (intptr_t) handle);
 }
 
 JNIEXPORT jint JNICALL
-Java_com_local_usbmic_AAudioCapture_nativeXRuns(JNIEnv *env, jclass cls, jlong handle) {
+Java_com_local_micdroid_AAudioCapture_nativeXRuns(JNIEnv *env, jclass cls, jlong handle) {
     (void) env;
     (void) cls;
     return AAudioStream_getXRunCount((AAudioStream *) (intptr_t) handle);
 }
 
 JNIEXPORT void JNICALL
-Java_com_local_usbmic_AAudioCapture_nativeClose(JNIEnv *env, jclass cls, jlong handle) {
+Java_com_local_micdroid_AAudioCapture_nativeClose(JNIEnv *env, jclass cls, jlong handle) {
     (void) env;
     (void) cls;
     AAudioStream *s = (AAudioStream *) (intptr_t) handle;

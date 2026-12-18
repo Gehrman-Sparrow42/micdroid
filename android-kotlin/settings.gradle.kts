@@ -14,5 +14,5 @@ dependencyResolutionManagement {
     }
 }
 
-rootProject.name = "UsbMic"
+rootProject.name = "MicDroid"
 include(":app")

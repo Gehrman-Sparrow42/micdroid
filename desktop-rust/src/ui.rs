@@ -67,14 +67,14 @@ pub fn run(ctl: Arc<Controller>) -> eframe::Result {
     let icon = egui::IconData { rgba: render_icon(64, ICON_BLUE), width: 64, height: 64 };
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_title("USB Mic")
+            .with_title("MicDroid")
             .with_icon(Arc::new(icon))
             .with_inner_size([600.0, 640.0])
             .with_min_inner_size([480.0, 420.0]),
         centered: true,
         ..Default::default()
     };
-    eframe::run_native("usbmic", options, Box::new(move |cc| Ok(Box::new(App::new(cc, ctl)))))
+    eframe::run_native("micdroid", options, Box::new(move |cc| Ok(Box::new(App::new(cc, ctl)))))
 }
 
 impl App {
@@ -229,7 +229,7 @@ impl eframe::App for App {
 
         egui::CentralPanel::default().show(ui, |ui| {
             egui::ScrollArea::vertical().show(ui, |ui| {
-                ui.heading("USB Mic");
+                ui.heading("MicDroid");
                 ui.add_space(6.0);
                 let wifi_mhz = sh.phone_wifi_mhz.load(Ordering::Relaxed);
                 let phone = PhoneStatus { client: &client, kbps: self.kbps, wifi_mhz };
@@ -407,7 +407,7 @@ impl App {
         }
         ui.weak(
             "Phone and PC must be on the same network. If the phone cannot connect, set this network \
-             to Private in Windows settings or allow USB Mic in Windows Firewall.",
+             to Private in Windows settings or allow MicDroid in Windows Firewall.",
         );
         ui.add_space(6.0);
         paired_phones(ui, &self.ctl.shared.pairings);
@@ -463,7 +463,7 @@ impl App {
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if ui
-                    .button("Quit USB Mic")
+                    .button("Quit MicDroid")
                     .on_hover_text("Stop streaming and remove the tray icon")
                     .clicked()
                 {
@@ -474,7 +474,7 @@ impl App {
         if let Some(e) = &self.autostart_error {
             ui.colored_label(RED, e);
         }
-        ui.weak("Closing this window keeps USB Mic running in the tray (bottom-right). Use Quit to stop it.");
+        ui.weak("Closing this window keeps MicDroid running in the tray (bottom-right). Use Quit to stop it.");
     }
 }
 

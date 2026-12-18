@@ -76,7 +76,7 @@ Android 14 ve sonrası arka planda mikrofon kullanımı konusunda kısıtlayıc�
 
 ### Klasör Yapısı
 ```text
-android-kotlin/app/src/main/java/com/local/usbmic/
+android-kotlin/app/src/main/java/com/local/micdroid/
 ├── MainActivity.kt         # İzin isteme ve minimal Compose arayüzü
 ├── MicForegroundService.kt # Kalıcı bildirim, WakeLock ve servis yaşam döngüsü
 └── AudioStreamer.kt        # AudioRecord okuma + TCP soket + reconnect döngüsü

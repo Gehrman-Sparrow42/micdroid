@@ -1,4 +1,4 @@
-// Embeds the app icon and version info into usbmic.exe so it shows up in
+// Embeds the app icon and version info into micdroid.exe so it shows up in
 // Explorer, the taskbar and Task Manager's startup list.
 
 include!("src/icon_draw.rs");
@@ -58,13 +58,13 @@ fn main() {
         return;
     }
     let out_dir = std::path::PathBuf::from(std::env::var("OUT_DIR").unwrap());
-    let ico = out_dir.join("usbmic.ico");
+    let ico = out_dir.join("micdroid.ico");
     std::fs::write(&ico, make_ico(&[16, 20, 24, 32, 40, 48, 64, 256])).expect("write icon");
 
     let mut res = winresource::WindowsResource::new();
     res.set_icon(ico.to_str().unwrap());
-    res.set("FileDescription", "USB Mic");
-    res.set("ProductName", "USB Mic");
+    res.set("FileDescription", "MicDroid");
+    res.set("ProductName", "MicDroid");
     if let Err(e) = res.compile() {
         // Not fatal: the app works without an embedded icon.
         println!("cargo:warning=could not embed the exe icon: {e}");

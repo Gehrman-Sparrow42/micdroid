@@ -1,6 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <string name="app_name" translatable="false">USB Mic</string>
+    <string name="app_name" translatable="false">MicDroid</string>
     <string name="channel_name">Microphone streaming</string>
     <string name="start">Start</string>
     <string name="stop">Stop</string>
@@ -13,7 +13,7 @@
     <string name="link_streaming">Streaming to PC</string>
     <string name="link_mic_error">Microphone error</string>
     <string name="hint_stopped">Connect the USB cable and press Start.</string>
-    <string name="hint_no_pc">Open the USB Mic app on the PC and plug in the cable (USB debugging on). Retrying every second.</string>
+    <string name="hint_no_pc">Open the MicDroid app on the PC and plug in the cable (USB debugging on). Retrying every second.</string>
     <string name="hint_streaming">You can lock the screen; streaming continues.</string>
     <string name="permission_denied">Microphone permission is required.</string>
     <string name="source_title">Audio processing</string>

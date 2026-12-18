@@ -127,7 +127,7 @@ def main() -> int:
     if key is None:
         raise SystemExit("PC sent a challenge to an unpaired sender")
     nonce_s = base64.b64decode(challenge["nonce_s"])
-    transcript = (f"usbmic-v2\n{args.device_id}\n{challenge['pc_id']}\n{b64(nonce_c)}\n{b64(nonce_s)}").encode()
+    transcript = (f"micdroid-v2\n{args.device_id}\n{challenge['pc_id']}\n{b64(nonce_c)}\n{b64(nonce_s)}").encode()
     send_msg(ctl, {"t": "auth", "mac": b64(hmac.new(key, transcript + b"\ncli", hashlib.sha256).digest())})
     welcome = recv_msg(ctl)
     if welcome.get("t") != "welcome":
@@ -136,7 +136,7 @@ def main() -> int:
     expected = hmac.new(key, transcript + b"\nsrv", hashlib.sha256).digest()
     if not hmac.compare_digest(base64.b64decode(welcome["mac"]), expected):
         raise SystemExit("PC failed authentication")
-    aead = AESGCM(HKDF(hashes.SHA256(), 16, nonce_c + nonce_s, b"usbmic audio v2").derive(key))
+    aead = AESGCM(HKDF(hashes.SHA256(), 16, nonce_c + nonce_s, b"micdroid audio v2").derive(key))
     ctl.settimeout(None)
     session = welcome["session_id"]
     config = dict(welcome["config"])

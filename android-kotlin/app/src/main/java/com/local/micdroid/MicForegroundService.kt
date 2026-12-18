@@ -1,4 +1,4 @@
-package com.local.usbmic
+package com.local.micdroid
 
 import android.app.Notification
 import android.app.NotificationChannel
@@ -36,13 +36,13 @@ class MicForegroundService : Service() {
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         when (intent?.action) {
             ACTION_STOP -> {
-                UsbMicState.setWantStreaming(this, false)
+                MicDroidState.setWantStreaming(this, false)
                 stopEverything()
                 return START_NOT_STICKY
             }
             ACTION_TOGGLE_MUTE -> {
-                UsbMicState.muted.value = !UsbMicState.muted.value
-                UsbMicState.save(this)
+                MicDroidState.muted.value = !MicDroidState.muted.value
+                MicDroidState.save(this)
                 if (streamer == null) stopSelf()
                 return START_NOT_STICKY
             }
@@ -56,25 +56,25 @@ class MicForegroundService : Service() {
             0
         }
         ServiceCompat.startForeground(
-            this, NOTIFICATION_ID, buildNotification(UsbMicState.link.value, UsbMicState.muted.value), fgsType,
+            this, NOTIFICATION_ID, buildNotification(MicDroidState.link.value, MicDroidState.muted.value), fgsType,
         )
         // Held for the whole session; the timeout is only a safety net in case
         // the service is somehow leaked.
         wakeLock = (getSystemService(Context.POWER_SERVICE) as PowerManager)
-            .newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "UsbMic::stream")
+            .newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "MicDroid::stream")
             .apply { setReferenceCounted(false); acquire(WAKELOCK_TIMEOUT_MS) }
         streamer = AudioStreamer(applicationContext).also { it.start() }
         scope.launch {
             // Keep the Wi-Fi radio out of power save while streaming over
             // Wi-Fi; otherwise packets leave in bursts with the screen off.
-            combine(UsbMicState.connection, UsbMicState.transport) { c, t -> c == Connection.WIFI || t == Connection.WIFI }
+            combine(MicDroidState.connection, MicDroidState.transport) { c, t -> c == Connection.WIFI || t == Connection.WIFI }
                 .distinctUntilChanged()
                 .collect { setWifiLock(it) }
         }
-        UsbMicState.setWantStreaming(this, true)
+        MicDroidState.setWantStreaming(this, true)
 
         scope.launch {
-            combine(UsbMicState.link, UsbMicState.muted) { l, m -> l to m }
+            combine(MicDroidState.link, MicDroidState.muted) { l, m -> l to m }
                 .distinctUntilChanged()
                 .collect { (link, muted) ->
                     if (link == Link.STOPPED) return@collect
@@ -96,7 +96,7 @@ class MicForegroundService : Service() {
                 WifiManager.WIFI_MODE_FULL_HIGH_PERF
             }
             wifiLock = getSystemService(WifiManager::class.java)
-                ?.createWifiLock(mode, "UsbMic::wifi")
+                ?.createWifiLock(mode, "MicDroid::wifi")
                 ?.apply { setReferenceCounted(false); acquire() }
         } else if (!on) {
             wifiLock?.let { if (it.isHeld) it.release() }
@@ -160,12 +160,12 @@ class MicForegroundService : Service() {
     }
 
     companion object {
-        private const val CHANNEL_ID = "usbmic"
+        private const val CHANNEL_ID = "micdroid"
         private const val NOTIFICATION_ID = 1
         private const val WAKELOCK_TIMEOUT_MS = 12 * 60 * 60 * 1000L
-        const val ACTION_START = "com.local.usbmic.START"
-        const val ACTION_STOP = "com.local.usbmic.STOP"
-        const val ACTION_TOGGLE_MUTE = "com.local.usbmic.TOGGLE_MUTE"
+        const val ACTION_START = "com.local.micdroid.START"
+        const val ACTION_STOP = "com.local.micdroid.STOP"
+        const val ACTION_TOGGLE_MUTE = "com.local.micdroid.TOGGLE_MUTE"
 
         fun start(context: Context) {
             ContextCompat.startForegroundService(

@@ -1,4 +1,4 @@
-//! Paired phones, persisted in %LOCALAPPDATA%\usbmic\pairings.json.
+//! Paired phones, persisted in %LOCALAPPDATA%\micdroid\pairings.json.
 //!
 //! Each phone pairs once over USB (a `pair_request` through the adb tunnel)
 //! and gets a random 32-byte key; Wi-Fi sessions then authenticate with it

@@ -1691,6 +1691,31 @@ dependencies = [
 ]
 
 [[package]]
+name = "micdroid"
+version = "0.2.0"
+dependencies = [
+ "aes-gcm",
+ "anyhow",
+ "base64",
+ "cpal",
+ "eframe",
+ "env_logger",
+ "getrandom 0.2.17",
+ "hkdf",
+ "hmac",
+ "log",
+ "raw-window-handle",
+ "ringbuf",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tray-icon",
+ "windows-sys 0.61.2",
+ "winreg",
+ "winresource",
+]
+
+[[package]]
 name = "miniz_oxide"
 version = "0.8.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2936,31 +2961,6 @@ checksum = "fc1de2c688dc15305988b563c3854064043356019f97a4b46276fe734c4f07ea"
 dependencies = [
  "crypto-common",
  "subtle",
-]
-
-[[package]]
-name = "usbmic"
-version = "0.2.0"
-dependencies = [
- "aes-gcm",
- "anyhow",
- "base64",
- "cpal",
- "eframe",
- "env_logger",
- "getrandom 0.2.17",
- "hkdf",
- "hmac",
- "log",
- "raw-window-handle",
- "ringbuf",
- "serde",
- "serde_json",
- "sha2",
- "tray-icon",
- "windows-sys 0.61.2",
- "winreg",
- "winresource",
 ]
 
 [[package]]

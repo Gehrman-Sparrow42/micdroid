@@ -42,9 +42,9 @@ fn init_logging() {
     // Release builds have no console (windows_subsystem), so log to a file
     // that users can attach to bug reports.
     if !cfg!(debug_assertions) {
-        if let Some(dir) = std::env::var_os("LOCALAPPDATA").map(|d| std::path::PathBuf::from(d).join("usbmic")) {
+        if let Some(dir) = settings::data_dir() {
             let _ = std::fs::create_dir_all(&dir);
-            if let Ok(f) = std::fs::File::create(dir.join("usbmic.log")) {
+            if let Ok(f) = std::fs::File::create(dir.join("micdroid.log")) {
                 b.target(env_logger::Target::Pipe(Box::new(f)));
             }
         }
@@ -69,8 +69,9 @@ fn main() {
         }
     };
 
+    settings::migrate_legacy_data_dir();
     init_logging();
-    log::info!("USB Mic {} starting (background: {background})", env!("CARGO_PKG_VERSION"));
+    log::info!("MicDroid {} starting (background: {background})", env!("CARGO_PKG_VERSION"));
 
     // --- audio engine: runs for the whole lifetime of the process
     let settings = Settings::load();

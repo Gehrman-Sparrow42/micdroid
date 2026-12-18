@@ -1,4 +1,4 @@
-package com.local.usbmic
+package com.local.micdroid
 
 import java.security.MessageDigest
 import java.security.SecureRandom
@@ -28,7 +28,7 @@ object Crypto {
     fun unb64(s: String): ByteArray = Base64.getDecoder().decode(s.trim())
 
     fun transcript(deviceId: String, pcId: String, nonceC: ByteArray, nonceS: ByteArray) =
-        "usbmic-v2\n$deviceId\n$pcId\n${b64(nonceC)}\n${b64(nonceS)}"
+        "micdroid-v2\n$deviceId\n$pcId\n${b64(nonceC)}\n${b64(nonceS)}"
 
     fun mac(key: ByteArray, transcript: String, role: String): ByteArray =
         hmac(key, "$transcript\n$role".toByteArray(Charsets.UTF_8))
@@ -37,10 +37,10 @@ object Crypto {
     fun verifyMac(key: ByteArray, transcript: String, role: String, tag: ByteArray) =
         MessageDigest.isEqual(mac(key, transcript, role), tag)
 
-    /** HKDF-SHA256(ikm = key, salt = nonceC || nonceS, info = "usbmic audio v2"), 16 bytes. */
+    /** HKDF-SHA256(ikm = key, salt = nonceC || nonceS, info = "micdroid audio v2"), 16 bytes. */
     fun audioKey(key: ByteArray, nonceC: ByteArray, nonceS: ByteArray): ByteArray {
         val prk = hmac(nonceC + nonceS, key)
-        return hmac(prk, "usbmic audio v2".toByteArray(Charsets.US_ASCII) + byteArrayOf(1)).copyOf(16)
+        return hmac(prk, "micdroid audio v2".toByteArray(Charsets.US_ASCII) + byteArrayOf(1)).copyOf(16)
     }
 
     private fun hmac(key: ByteArray, data: ByteArray): ByteArray =

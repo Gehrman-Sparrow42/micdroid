@@ -12,7 +12,7 @@
     <string name="link_streaming">PC\'ye aktarılıyor</string>
     <string name="link_mic_error">Mikrofon hatası</string>
     <string name="hint_stopped">USB kablosunu tak ve Başlat\'a bas.</string>
-    <string name="hint_no_pc">PC\'de USB Mic uygulamasını aç ve kabloyu tak (USB hata ayıklama açık olmalı). Her saniye yeniden deneniyor.</string>
+    <string name="hint_no_pc">PC\'de MicDroid uygulamasını aç ve kabloyu tak (USB hata ayıklama açık olmalı). Her saniye yeniden deneniyor.</string>
     <string name="hint_streaming">Ekranı kilitleyebilirsin; aktarım devam eder.</string>
     <string name="permission_denied">Mikrofon izni gerekli.</string>
     <string name="source_title">Ses işleme</string>

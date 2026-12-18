@@ -1,4 +1,4 @@
-package com.local.usbmic
+package com.local.micdroid
 
 import android.annotation.SuppressLint
 import android.content.Context
@@ -29,7 +29,7 @@ interface Capture {
     fun close()
 
     companion object {
-        private const val TAG = "UsbMic"
+        private const val TAG = "MicDroid"
 
         /**
          * Open the best capture path for [mode].
@@ -102,7 +102,7 @@ class AAudioCapture(source: Int, sampleRate: Int) : Capture {
 
     companion object {
         init {
-            System.loadLibrary("usbmic_native")
+            System.loadLibrary("micdroid_native")
         }
 
         @JvmStatic private external fun nativeOpen(preset: Int, rate: Int, info: IntArray): Long

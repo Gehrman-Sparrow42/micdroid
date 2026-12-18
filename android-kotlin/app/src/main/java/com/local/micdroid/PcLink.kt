@@ -1,4 +1,4 @@
-package com.local.usbmic
+package com.local.micdroid
 
 import android.content.Context
 import android.net.ConnectivityManager
@@ -33,7 +33,7 @@ interface PcLink {
     fun close()
 }
 
-private const val TAG = "UsbMic"
+private const val TAG = "MicDroid"
 private const val CONNECT_TIMEOUT_MS = 2000
 private const val HANDSHAKE_TIMEOUT_MS = 2000
 
@@ -124,7 +124,7 @@ class WifiLink private constructor(
     override val description = "Wi-Fi ($pcName)"
 
     init {
-        Thread(::readControl, "usbmic-ctl").apply { isDaemon = true; start() }
+        Thread(::readControl, "micdroid-ctl").apply { isDaemon = true; start() }
     }
 
     private fun readControl() {
@@ -139,11 +139,11 @@ class WifiLink private constructor(
                         clock.anchor()?.let { (s, t) -> pong.put("cap_s", s).put("cap_t", t) }
                         pong.put("t_ph", CaptureClock.nowUs())
                         val mhz = wifiMhz(context, network)
-                        UsbMicState.wifiMhz.value = mhz
+                        MicDroidState.wifiMhz.value = mhz
                         if (mhz > 0) pong.put("f_mhz", mhz)
                         writeControl(pong)
                     }
-                    "report" -> UsbMicState.netReport.value = NetReport(
+                    "report" -> MicDroidState.netReport.value = NetReport(
                         lossPct = m.optDouble("loss_pct").toFloat(),
                         concealed = m.optLong("concealed"),
                         recovered = m.optLong("recovered"),
@@ -201,8 +201,8 @@ class WifiLink private constructor(
         failure = failure ?: "closed"
         runCatching { udp.close() }
         runCatching { ctl.close() }
-        UsbMicState.netReport.value = null
-        UsbMicState.wifiMhz.value = 0
+        MicDroidState.netReport.value = null
+        MicDroidState.wifiMhz.value = 0
     }
 
     companion object {

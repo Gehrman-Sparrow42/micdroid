@@ -3,15 +3,18 @@ plugins {
     id("org.jetbrains.kotlin.plugin.compose")
 }
 
+// APKs come out as MicDroid-debug.apk / MicDroid-release.apk.
+base.archivesName = "MicDroid"
+
 android {
-    namespace = "com.local.usbmic"
+    namespace = "com.local.micdroid"
     // Current AndroidX/Compose releases require compiling against 37.1.
     compileSdk {
         version = release(37) { minorApiLevel = 1 }
     }
 
     defaultConfig {
-        applicationId = "com.local.usbmic"
+        applicationId = "com.local.micdroid"
         // 28: AAudio input presets (used for screen-off friendly capture).
         minSdk = 28
         targetSdk = 37

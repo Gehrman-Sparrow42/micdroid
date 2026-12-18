@@ -1,4 +1,4 @@
-package com.local.usbmic
+package com.local.micdroid
 
 import android.content.Context
 import android.security.keystore.KeyGenParameterSpec
@@ -29,9 +29,9 @@ class NotPairedException(message: String) : IOException(message)
  * in the Android Keystore and never leaves it.
  */
 object Pairing {
-    private const val TAG = "UsbMic"
+    private const val TAG = "MicDroid"
     private const val PREFS = "pairing"
-    private const val ALIAS = "usbmic-pairing"
+    private const val ALIAS = "micdroid-pairing"
     private const val PC_PREFIX = "pc."
 
     fun deviceId(context: Context): String {
