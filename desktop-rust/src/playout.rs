@@ -204,20 +204,46 @@ impl Playout {
 /// Packet delay variation: how much later than the earliest packet in the
 /// window each packet arrived, relative to when it was captured. The 95th
 /// percentile is what the jitter buffer has to cover.
+///
+/// Stalls (the network holds packets for ~100 ms, then releases them at
+/// once) are tracked as events. An isolated stall is left to the playout's
+/// stretching and kept out of the percentile: covering it would raise the
+/// target for the whole window plus the slow decay (~40 s of extra latency
+/// for one event). When stalls come often (`FREQUENT_STALLS` within
+/// `STALL_MEMORY_SECS`) they are included, so the buffer grows to absorb them.
 pub struct JitterEstimator {
     rate: f64,
     base: Option<Instant>,
     last_index: u32,
     index: i64,
-    /// (arrival time s, transit s) for the last WINDOW seconds.
-    samples: VecDeque<(f64, f64)>,
+    /// (arrival time s, transit s, part of a stall) for the last WINDOW seconds.
+    samples: VecDeque<(f64, f64, bool)>,
+    /// Arrival times (s) of stall starts within STALL_MEMORY_SECS.
+    stalls: VecDeque<f64>,
+    /// Transit (s) above which a packet counts as stalled; set from the
+    /// window once a second by `percentile_ms`.
+    stall_above: Option<f64>,
+    in_stall: bool,
 }
 
 impl JitterEstimator {
     const WINDOW_SECS: f64 = 10.0;
+    const STALL_MEMORY_SECS: f64 = 60.0;
+    /// A packet is stalled when it is this much later than the p95 delay.
+    const STALL_MARGIN_S: f64 = 0.020;
+    pub const FREQUENT_STALLS: usize = 3;
 
     pub fn new(rate: u32) -> Self {
-        Self { rate: rate as f64, base: None, last_index: 0, index: 0, samples: VecDeque::new() }
+        Self {
+            rate: rate as f64,
+            base: None,
+            last_index: 0,
+            index: 0,
+            samples: VecDeque::new(),
+            stalls: VecDeque::new(),
+            stall_above: None,
+            in_stall: false,
+        }
     }
 
     pub fn on_packet(&mut self, sample_index: u32, arrival: Instant) {
@@ -230,24 +256,54 @@ impl JitterEstimator {
         self.last_index = sample_index;
         let t = arrival.duration_since(base).as_secs_f64();
         let transit = t - self.index as f64 / self.rate;
-        self.samples.push_back((t, transit));
-        while self.samples.front().is_some_and(|&(t0, _)| t - t0 > Self::WINDOW_SECS) {
+        let stalled = self.stall_above.is_some_and(|above| transit > above);
+        if stalled && !self.in_stall {
+            self.stalls.push_back(t);
+        }
+        self.in_stall = stalled;
+        self.samples.push_back((t, transit, stalled));
+        while self.samples.front().is_some_and(|&(t0, _, _)| t - t0 > Self::WINDOW_SECS) {
             self.samples.pop_front();
+        }
+        while self.stalls.front().is_some_and(|&t0| t - t0 > Self::STALL_MEMORY_SECS) {
+            self.stalls.pop_front();
         }
     }
 
+    /// Stall events in the last minute.
+    pub fn recent_stalls(&self) -> usize {
+        self.stalls.len()
+    }
+
     /// Percentile `q` (0..=1) of the delay variation in ms (0 with too few
-    /// samples). `q = 1.0` is the largest delay in the window.
-    pub fn percentile_ms(&self, q: f64) -> f32 {
+    /// samples). `q = 1.0` is the largest delay in the window. Stalled
+    /// packets count only if `with_stalls` or stalls are frequent.
+    /// Also refreshes the stall threshold (call about once a second).
+    pub fn percentile_ms(&mut self, q: f64, with_stalls: bool) -> f32 {
         if self.samples.len() < 20 {
             return 0.0;
         }
-        let min = self.samples.iter().map(|&(_, d)| d).fold(f64::INFINITY, f64::min);
-        let mut v: Vec<f64> = self.samples.iter().map(|&(_, d)| d - min).collect();
-        let k = ((v.len() as f64 * q) as usize).min(v.len() - 1);
-        let (_, p, _) = v.select_nth_unstable_by(k, |a, b| a.total_cmp(b));
-        (*p * 1000.0) as f32
+        let min = self.samples.iter().map(|&(_, d, _)| d).fold(f64::INFINITY, f64::min);
+        let mut all: Vec<f64> = self.samples.iter().map(|&(_, d, _)| d - min).collect();
+        let p95 = nth(&mut all, 0.95);
+        self.stall_above = Some(min + p95 + Self::STALL_MARGIN_S);
+        if with_stalls || self.stalls.len() >= Self::FREQUENT_STALLS {
+            return (nth(&mut all, q) * 1000.0) as f32;
+        }
+        let mut calm: Vec<f64> =
+            self.samples.iter().filter(|&&(_, _, stalled)| !stalled).map(|&(_, d, _)| d - min).collect();
+        if calm.is_empty() {
+            return (nth(&mut all, q) * 1000.0) as f32;
+        }
+        (nth(&mut calm, q) * 1000.0) as f32
     }
+}
+
+/// Value at quantile `q` of `v` (reorders `v`; `v` must not be empty).
+fn nth(v: &mut [f64], q: f64) -> f64 {
+    let k = ((v.len() as f64 * q) as usize).min(v.len() - 1);
+    let (_, p, _) = v.select_nth_unstable_by(k, |a, b| a.total_cmp(b));
+    *p
 }
 
 #[cfg(test)]
@@ -406,12 +462,40 @@ mod tests {
             // one 150 ms stall: 15 packets held and released together
             let held = if (200..215).contains(&i) { (215 - i) as u64 * 10 } else { 0 };
             spiky.on_packet(i * 480, t + Duration::from_millis(held));
+            if i % 100 == 99 {
+                steady.percentile_ms(0.99, false);
+                bumpy.percentile_ms(0.99, false);
+                spiky.percentile_ms(0.99, false);
+            }
         }
-        assert!(steady.percentile_ms(0.95) < 1.0);
-        let b = bumpy.percentile_ms(0.95);
+        assert!(steady.percentile_ms(0.95, false) < 1.0);
+        let b = bumpy.percentile_ms(0.95, false);
         assert!((29.0..31.0).contains(&b), "bumpy {b}");
-        // A rare stall hides below p95 but sets the maximum.
-        assert!(spiky.percentile_ms(0.95) < 1.0);
-        assert!(spiky.percentile_ms(1.0) > 140.0);
+        // Regular lateness is jitter, not a stall: p99 still covers it.
+        assert!(bumpy.percentile_ms(0.99, false) > 29.0);
+        assert_eq!(bumpy.recent_stalls(), 0);
+        // One stall: kept out of the target, but counted and in the maximum.
+        assert_eq!(spiky.recent_stalls(), 1);
+        assert!(spiky.percentile_ms(0.99, false) < 1.0);
+        assert!(spiky.percentile_ms(1.0, true) > 140.0);
+    }
+
+    #[test]
+    fn frequent_stalls_raise_the_estimate() {
+        let t0 = Instant::now();
+        let mut j = JitterEstimator::new(48000);
+        // A 100 ms stall once a second (as seen on 2.4 GHz).
+        for i in 0..1000u32 {
+            let t = t0 + Duration::from_millis(i as u64 * 10 + 3);
+            let k = i % 100;
+            let held = if (50..60).contains(&k) { (60 - k) as u64 * 10 } else { 0 };
+            j.on_packet(i * 480, t + Duration::from_millis(held));
+            if i % 100 == 99 {
+                j.percentile_ms(0.99, false);
+            }
+        }
+        assert!(j.recent_stalls() >= JitterEstimator::FREQUENT_STALLS);
+        let p = j.percentile_ms(0.99, false);
+        assert!(p > 80.0, "p99 {p}");
     }
 }

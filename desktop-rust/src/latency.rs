@@ -127,6 +127,13 @@ pub fn jitter_percentile(preset: Preset) -> f64 {
     }
 }
 
+/// Whether an isolated stall raises the Wi-Fi target. Only Stable covers
+/// every stall; the others leave a lone stall to stretching (a short
+/// concealment) and grow the buffer once stalls become frequent.
+pub fn cover_isolated_stalls(preset: Preset) -> bool {
+    preset == Preset::Stable
+}
+
 /// Smallest Wi-Fi target: the largest output callback (VB-Cable pulls up to
 /// ~22 ms at once when a callback runs late), one 10 ms packet interval and
 /// a margin. Below that the buffer cannot absorb even normal packet timing.

@@ -104,7 +104,8 @@ impl NetMeter {
     }
 
     /// `frames`: 10 ms frames played so far (received + concealed).
-    fn log_summary(&self, elapsed: Duration, what: &str, s: &crate::playout::Stats, frames: u64, underruns: u64) {
+    fn log_summary(&self, elapsed: Duration, what: &str, playout: &Playout, frames: u64, underruns: u64) {
+        let s = &playout.stats;
         if self.gaps.count() == 0 {
             return;
         }
@@ -134,7 +135,7 @@ impl NetMeter {
         };
         log::info!(
             "wifi {what} after {:.0} s: packet gap p99 {:.0} ms, max {:.0} ms, {} gaps > 40 ms; {delay}; {latency}; \
-             concealed {} of {frames} frames ({:.2} %, {} while stalled), recovered {}, late {}, output underruns since app start {underruns}",
+             concealed {} of {frames} frames ({:.2} %, {} while stalled), recovered {}, late {}, stalls in the last minute {}, output underruns since app start {underruns}",
             elapsed.as_secs_f32(),
             g.percentile_ms(0.99),
             g.max_ms(),
@@ -144,6 +145,7 @@ impl NetMeter {
             s.expanded,
             s.recovered,
             s.late,
+            playout.jitter.recent_stalls(),
         );
     }
 }
@@ -487,14 +489,14 @@ fn session_loop(
                     }
                     Msg::Bye => {
                         log::info!("phone said bye");
-                        meter.log_summary(start.elapsed(), "session", &playout.stats, emitted, shared.underruns.load(Ordering::Relaxed));
+                        meter.log_summary(start.elapsed(), "session", &playout, emitted, shared.underruns.load(Ordering::Relaxed));
                         return Ok(());
                     }
                     other => log::debug!("ignoring control message {other:?}"),
                 }
             }
             Ok(Event::ControlClosed(e)) => {
-                meter.log_summary(start.elapsed(), "session", &playout.stats, emitted, shared.underruns.load(Ordering::Relaxed));
+                meter.log_summary(start.elapsed(), "session", &playout, emitted, shared.underruns.load(Ordering::Relaxed));
                 bail!("control connection closed: {e}")
             }
             Err(RecvTimeoutError::Timeout) => {}
@@ -530,12 +532,12 @@ fn session_loop(
                 next_tick = now + TICK;
             }
             if now.duration_since(last_control) > CONTROL_TIMEOUT {
-                meter.log_summary(start.elapsed(), "session", &playout.stats, emitted, shared.underruns.load(Ordering::Relaxed));
+                meter.log_summary(start.elapsed(), "session", &playout, emitted, shared.underruns.load(Ordering::Relaxed));
                 bail!("no control messages for {CONTROL_TIMEOUT:?}");
             }
             if now >= next_summary {
                 next_summary += SUMMARY_EVERY;
-                meter.log_summary(start.elapsed(), "so far", &playout.stats, emitted, shared.underruns.load(Ordering::Relaxed));
+                meter.log_summary(start.elapsed(), "so far", &playout, emitted, shared.underruns.load(Ordering::Relaxed));
             }
             let gap_ms = meter.gap_live.max();
             let latency_ms = meter.latency_ms(shared.cb_period_us.get() / 1000.0).unwrap_or(0.0);
@@ -549,7 +551,9 @@ fn session_loop(
             // Rise at once, fall slowly: the buffer can only shrink as fast
             // as the drift correction drains it (~5 ms/s). A sudden drop
             // would trip the overfill limit and cause an audible skip.
-            let measured = playout.jitter.percentile_ms(latency::jitter_percentile(preset));
+            let measured = playout
+                .jitter
+                .percentile_ms(latency::jitter_percentile(preset), latency::cover_isolated_stalls(preset));
             let jitter = measured.max(shared.net_jitter_ms.get() - JITTER_FALL_PER_TICK_MS);
             shared.net_jitter_ms.set(jitter);
             shared.net_concealed.store(s.concealed, Ordering::Relaxed);

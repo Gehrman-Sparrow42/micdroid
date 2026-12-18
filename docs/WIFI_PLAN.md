@@ -443,7 +443,9 @@ Her faz kendi başına çalışır durumda biter, test edilir ve push'lanır.
    büyüyor. Hedef yükseldiğinde tamponun gerçekten büyümesinin tek hızlı yolu bu
    (±%0.5 sürüklenme düzeltmesi 100 ms'yi ~20 sn'de doldururdu).
 3. **Hedef yüzdeliği ön ayara bağlı:** Düşük gecikme p95, Dengeli/Özel p99, Kararlı maksimum.
-   Nadir takılmalar p95'in altında kalıyordu.
+   Nadir takılmalar p95'in altında kalıyordu. Faz 2'den sonra: tek başına bir takılma
+   (p95 + 20 ms'den geç gelen paket dizisi) hedefe katılmıyor, esnetmeye bırakılıyor; son 60 sn'de
+   3+ takılma varsa katılıyor. Kararlı her takılmayı karşılamaya devam ediyor.
 4. **Wi-Fi tabanı:** hedef en az "en büyük çıkış callback'i + 20 ms". VB-Cable geç kalan
    callback'te 1056 örnek (22 ms) çekiyor, yani bu PC'de taban ~42 ms. "Düşük gecikme" bu
    yüzden burada Dengeli ile aynı yerden başlıyor.
@@ -536,5 +538,25 @@ Bulgular:
 - **p95 gecikmeyi takılma sonrası hedef yükselmesi bozuyor:** Dengeli son 10 sn'nin p99'unu
   kullandığı için tek bir takılma hedefi ~135 ms'ye çıkarıyor; hedef 3 ms/sn düştüğü için
   her takılma ~40 sn yüksek gecikme bırakıyor. Medyan 63 ms'de kalıyor.
-- Önerilen ayar (yapılmadı): tek başına bir takılmayı esnetmeye bırakıp hedefi ancak
-  takılmalar sıklaşınca yükseltmek (ör. p99 yerine p95, ya da 10 sn'de tek olayı hariç tutmak).
+- Önerilen ayar sonradan yapıldı, bkz. aşağıdaki "Takılma ayarı".
+
+### Takılma ayarı ve gerçek neden (18 Aralık 2026)
+
+- `JitterEstimator` takılmaları olay olarak sayıyor. Tek takılma hedefi yükseltmiyor, 60 sn'de
+  3+ takılma yükseltiyor (`latency::cover_isolated_stalls`, Kararlı hariç). Özet logda
+  "stalls in the last minute".
+- Loopback, 30 sn'de bir 150 ms takılma: eski hedef 82 ms / gecikme 72 ms'ye kadar; yeni hedef
+  42 ms, gecikme sabit 57 ms; gizlenen çerçeve ikisinde de 44. Saniyede bir 100 ms takılmada
+  ikisi de hedefi ~125-130 ms'ye çıkarıyor.
+- **Telefonda (5 GHz, ekran kapalı 11 dk) p95 düzelmedi (~150 ms):** takılmalar tek değil,
+  ~2 dakikada bir **13 boşlukluk kümeler** hâlinde geliyor. Telefon logunda her küme Google
+  Play Hizmetleri'nin konum için yaptığı Wi-Fi taramasıyla (`NetworkLocationScanner`, ~2.6 sn,
+  23:12:31, 23:14:33, 23:16:36, 23:18:39) çakışıyor: radyo kanalları tek tek geziyor.
+  Küme sırasında tamponu büyütmek doğru (tarama başına ~12 gizlenen çerçeve; büyütmeden ~117
+  olurdu), ama sonrasında tampon sürüklenme düzeltmesi hızında (~5 ms/sn) boşaldığı için
+  her tarama ~40 sn yüksek gecikme bırakıyor. Bu ölçümde: medyan 63-67 ms, gizleme %0.11,
+  underrun 0, telefon tarafında kayıp/xrun 0.
+- Uygulama bu taramayı engelleyemiyor (düşük gecikme Wi-Fi kilidi açıkken de oluyor).
+  Seçenekler: telefonda Google Konum Doğruluğu / Wi-Fi taramayı kapatıp tekrar ölçmek;
+  ya da tarama sonrası tamponu daha hızlı boşaltmak (sessiz kısımlarda kısaltma, Faz 3+ işi).
+
