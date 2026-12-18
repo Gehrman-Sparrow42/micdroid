@@ -176,6 +176,7 @@ private fun UsbMicScreen() {
     val connection by UsbMicState.connection.collectAsStateWithLifecycle()
     val pcHost by UsbMicState.pcHost.collectAsStateWithLifecycle()
     val report by UsbMicState.netReport.collectAsStateWithLifecycle()
+    val wifiMhz by UsbMicState.wifiMhz.collectAsStateWithLifecycle()
     val running = link != Link.STOPPED
     var localNetworkDenied by remember { mutableStateOf(false) }
 
@@ -226,7 +227,7 @@ private fun UsbMicScreen() {
         ) {
             Text(stringResource(R.string.app_name), fontSize = 28.sp, fontWeight = FontWeight.SemiBold)
 
-            StatusCard(link, error, connection, report)
+            StatusCard(link, error, connection, report, wifiMhz)
 
             Button(
                 onClick = ::onStartStop,
@@ -343,13 +344,14 @@ private fun UsbMicScreen() {
 }
 
 @Composable
-private fun StatusCard(link: Link, error: String?, connection: Connection, report: NetReport?) {
+private fun StatusCard(link: Link, error: String?, connection: Connection, report: NetReport?, wifiMhz: Int) {
     val color = when (link) {
         Link.STREAMING -> GREEN
         Link.CONNECTING, Link.NO_PC -> AMBER
         Link.MIC_ERROR -> RED
         Link.STOPPED -> MaterialTheme.colorScheme.outline
     }
+    val secondary = MaterialTheme.colorScheme.onSurfaceVariant
     Card(modifier = Modifier.fillMaxWidth()) {
         Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
             Row(verticalAlignment = Alignment.CenterVertically) {
@@ -357,8 +359,12 @@ private fun StatusCard(link: Link, error: String?, connection: Connection, repor
                 Spacer(Modifier.width(10.dp))
                 Text(
                     stringResource(MicForegroundService.linkLabel(link)),
-                    fontSize = 18.sp, fontWeight = FontWeight.Medium,
+                    style = MaterialTheme.typography.titleMedium,
+                    modifier = Modifier.weight(1f),
                 )
+                if (connection == Connection.WIFI && link == Link.STREAMING && wifiMhz > 0) {
+                    BandLabel(wifiMhz)
+                }
             }
             val wifi = connection == Connection.WIFI
             val hint = when (link) {
@@ -369,23 +375,76 @@ private fun StatusCard(link: Link, error: String?, connection: Connection, repor
                 Link.STOPPED -> stringResource(if (wifi) R.string.hint_stopped_wifi else R.string.hint_stopped)
             }
             if (hint.isNotEmpty()) {
-                Text(hint, fontSize = 13.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                Text(hint, style = MaterialTheme.typography.bodySmall, color = secondary)
             }
             if (wifi && link == Link.NO_PC && !error.isNullOrEmpty()) {
-                Text(error, fontSize = 13.sp, color = MaterialTheme.colorScheme.error)
+                Text(error, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error)
             }
-            if (wifi && link == Link.STREAMING && report != null) {
-                Text(
-                    stringResource(R.string.net_stats, report.lossPct, report.jitterMs, report.targetMs, report.rttMs),
-                    fontSize = 13.sp,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                )
-                if (report.latencyMs > 0f) {
+            if (wifi && link == Link.STREAMING) {
+                if (wifiMhz in 1..2999) {
                     Text(
-                        stringResource(R.string.net_latency, report.latencyMs, report.gapMs),
-                        fontSize = 13.sp,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        stringResource(R.string.band_24_hint),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.error,
                     )
+                }
+                if (report != null) {
+                    Spacer(Modifier.height(4.dp))
+                    NetStats(report)
+                }
+            }
+        }
+    }
+}
+
+/** "5 GHz" / "2.4 GHz" with a dot: green on 5 or 6 GHz, amber on 2.4 GHz. */
+@Composable
+private fun BandLabel(mhz: Int) {
+    val (label, dot) = when {
+        mhz < 3000 -> R.string.band_24 to AMBER
+        mhz < 5925 -> R.string.band_5 to GREEN
+        else -> R.string.band_6 to GREEN
+    }
+    Row(verticalAlignment = Alignment.CenterVertically) {
+        Canvas(Modifier.size(8.dp)) { drawCircle(dot) }
+        Spacer(Modifier.width(6.dp))
+        Text(
+            stringResource(label),
+            style = MaterialTheme.typography.labelLarge,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+        )
+    }
+}
+
+/** The PC's once-a-second report as a two-column grid of labelled values. */
+@Composable
+private fun NetStats(r: NetReport) {
+    val latency = if (r.latencyMs > 0f) {
+        stringResource(R.string.stat_ms_approx, r.latencyMs)
+    } else {
+        stringResource(R.string.stat_unknown)
+    }
+    val cells = listOf(
+        R.string.stat_latency to latency,
+        R.string.stat_buffer to stringResource(R.string.stat_ms, r.targetMs),
+        R.string.stat_loss to stringResource(R.string.stat_pct, r.lossPct),
+        R.string.stat_rtt to stringResource(R.string.stat_ms, r.rttMs),
+    )
+    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        cells.chunked(2).forEach { row ->
+            Row(Modifier.fillMaxWidth()) {
+                row.forEach { (label, value) ->
+                    Column(Modifier.weight(1f)) {
+                        Text(
+                            stringResource(label),
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                        Text(
+                            value,
+                            style = MaterialTheme.typography.bodyLarge.copy(fontFeatureSettings = "tnum"),
+                        )
+                    }
                 }
             }
         }

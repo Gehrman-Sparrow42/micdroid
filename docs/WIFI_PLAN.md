@@ -1,6 +1,6 @@
 # Wi-Fi Desteği: Tasarım ve Uygulama Planı
 
-> Durum: **Faz 0, 1 ve 2'nin ölçüm kısmı uygulandı** (bkz. §14). Faz 2 kabul testi 5 GHz'de yapıldı, kısmen geçti (ekran 30 dk kesintisiz kapalı kalmadı, Dengeli'de p95 gecikme hedefin üstünde). Faz 3-6 bekliyor. Hedef sürüm: protokol v2, masaüstü 0.3, Android 0.3.
+> Durum: **Faz 0, 1 ve 2 uygulandı** (bkz. §14). 5 GHz'de tarama sonrası hızlı boşaltmayla p95 gecikme 78 ms; 30 dk kesintisiz ekran kapalı test henüz tekrarlanmadı. Faz 3-6 bekliyor. Hedef sürüm: protokol v2, masaüstü 0.3, Android 0.3.
 > Kararlar: gecikme ön ayarları seçilebilir (§6.5), QR eşleştirme ilk sürümde var (§4.4),
 > ham PCM Wi-Fi'da seçenek olarak kalıyor (§7).
 > Bu belge USB sürümünün (protokol v1, `docs/PROTOCOL.md`) üzerine kurulur; mevcut
@@ -560,3 +560,32 @@ Bulgular:
   Seçenekler: telefonda Google Konum Doğruluğu / Wi-Fi taramayı kapatıp tekrar ölçmek;
   ya da tarama sonrası tamponu daha hızlı boşaltmak (sessiz kısımlarda kısaltma, Faz 3+ işi).
 
+### Tarama kümelerine karşı uygulama tarafı çözüm (19 Aralık 2026)
+
+Kullanıcı kararı: telefonda Google Konum Doğruluğu / Wi-Fi taraması kapatılmayacak; uygulama
+bu kümelerle kendisi başa çıkmalı.
+
+- **Sessiz çerçeve boşaltma (`drain.rs`):** tampon hedef + 10 ms'nin üstündeyken sessiz 10 ms
+  çerçeveler (oda gürültüsünün en fazla 2 katı ve -40 dBFS altı) 1 ms çapraz geçişle atılıyor.
+  Konuşma/müzik kesilmiyor; sürekli seste yalnızca sürüklenme düzeltmesi boşaltıyor.
+  Küme sürerken (son 3 sn'de takılma) boşaltma yapılmıyor: esnetmenin büyüttüğü tampon
+  kümenin sonraki takılmasını karşılıyor (yoksa gizleme ~3 kat arttı).
+- **Kümenin bittiğini algılama:** son 3 sn'de takılma yoksa takılmış paketler hedefe katılmıyor.
+- **Hızlı hedef düşüşü:** sabit 3 ms/sn yerine hedef, tamponun takip edebileceği kadar
+  (tampon ≤ 2.5 × hedef, aşırı dolma sınırının altında) düşüyor.
+- Gürültü tabanı -70 dBFS altına inmiyor (sönen gizleme çerçeveleri tabanı sıfıra çekip
+  boşaltmayı ~25 sn kilitliyordu; loopback'te bulundu).
+- `wifi_sender.py --spike-count N --spike-spacing MS`: tarama benzeri küme.
+
+Loopback (40 sn'de bir 13 × 100 ms küme, 2 dk): eski sürüm medyan 125 ms, 80 ms üstünde
+82/120 sn; yeni sürüm sessiz sinyalde medyan 59 ms, 80 ms üstünde 16/120 sn, gizleme aynı
+(~50 çerçeve). Yüksek sürekli tonda (sessiz an yok) medyan 74 ms, 50/120 sn.
+
+Telefon (5 GHz, 11 dk, çoğunlukla ekran kapalı): uçtan uca **medyan 67 ms, p95 78 ms, en fazla
+97 ms** (önce p95 ~150 ms); gizleme %0.05, 1 tarama kümesi (35 takılma) 97 ms'yi aşmadan atlatıldı.
+Son 2 dakikada 20 çıkış underrun'ı oldu; zamanı PC'de 41 sn'lik bir derlemeyle örtüşüyor
+(CPU yükü). Derlemesiz tekrar ölçümle doğrulanacak.
+
+Arayüz: telefon durum kartında Wi-Fi bandı (5 GHz yeşil, 2.4 GHz amber + uyarı) ve
+gecikme / tampon / kayıp / gidiş-dönüş ızgarası; PC durumunda "Wi-Fi 5 GHz" ve 2.4 GHz uyarısı
+(telefon `pong`'da `f_mhz` gönderiyor).

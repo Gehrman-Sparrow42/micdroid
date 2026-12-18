@@ -231,7 +231,16 @@ impl eframe::App for App {
             egui::ScrollArea::vertical().show(ui, |ui| {
                 ui.heading("USB Mic");
                 ui.add_space(6.0);
-                status_grid(ui, &adb, &client, &output, &server_err, &listen, self.kbps);
+                let wifi_mhz = sh.phone_wifi_mhz.load(Ordering::Relaxed);
+                let phone = PhoneStatus { client: &client, kbps: self.kbps, wifi_mhz };
+                status_grid(ui, &adb, &phone, &output, &server_err, &listen);
+                if client.as_ref().is_some_and(|c| c.transport == Transport::Wifi) && (1..3000).contains(&wifi_mhz) {
+                    ui.colored_label(
+                        AMBER,
+                        "The phone is on 2.4 GHz Wi-Fi: expect more delay and short dropouts. \
+                         Connect it to a 5 GHz network if you can.",
+                    );
+                }
 
                 if let OutputStatus::Running { device, .. } = &output {
                     if !device.contains(audio::PREFERRED_DEVICE) {
@@ -467,12 +476,12 @@ impl App {
 fn status_grid(
     ui: &mut egui::Ui,
     adb: &AdbStatus,
-    client: &Option<crate::state::ClientInfo>,
+    phone: &PhoneStatus,
     output: &OutputStatus,
     server_err: &Option<String>,
     listen: &str,
-    kbps: f32,
 ) {
+    let PhoneStatus { client, kbps, wifi_mhz } = *phone;
     egui::Grid::new("status").num_columns(3).spacing([8.0, 6.0]).show(ui, |ui| {
         let (ok, text) = match adb {
             AdbStatus::Starting => (None, "starting...".to_string()),
@@ -494,7 +503,10 @@ fn status_grid(
         } else if let Some(c) = client {
             let ch = if c.channels == 1 { "mono" } else { "stereo" };
             let via = match c.transport {
-                Transport::Wifi => format!("Wi-Fi ({}, {})", c.name, c.addr),
+                Transport::Wifi => match band_label(wifi_mhz) {
+                    Some(band) => format!("Wi-Fi {band} ({}, {})", c.name, c.addr),
+                    None => format!("Wi-Fi ({}, {})", c.name, c.addr),
+                },
                 _ => "USB".to_string(),
             };
             (Some(true), format!("{via} - {} Hz {ch} - {kbps:.0} KB/s", c.sample_rate))
@@ -519,6 +531,25 @@ fn status_grid(
         ui.label(text);
         ui.end_row();
     });
+}
+
+/// The connected phone as shown in the status grid.
+#[derive(Clone, Copy)]
+struct PhoneStatus<'a> {
+    client: &'a Option<crate::state::ClientInfo>,
+    kbps: f32,
+    /// Frequency (MHz) of the phone's Wi-Fi link, 0 if unknown.
+    wifi_mhz: u32,
+}
+
+/// "2.4 GHz" / "5 GHz" / "6 GHz" for a Wi-Fi channel frequency.
+fn band_label(mhz: u32) -> Option<&'static str> {
+    match mhz {
+        0 => None,
+        1..=2999 => Some("2.4 GHz"),
+        3000..=5924 => Some("5 GHz"),
+        _ => Some("6 GHz"),
+    }
 }
 
 fn processing_section(ui: &mut egui::Ui, s: &mut Settings, gate_open: bool, reduction_db: f32) {

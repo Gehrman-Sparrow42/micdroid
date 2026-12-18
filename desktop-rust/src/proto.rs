@@ -60,6 +60,9 @@ pub enum Msg {
         cap_s: Option<u32>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         cap_t: Option<u64>,
+        /// Frequency (MHz) of the phone's Wi-Fi link, for the UI.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        f_mhz: Option<u32>,
     },
     Bye,
 

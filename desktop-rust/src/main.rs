@@ -3,6 +3,7 @@
 mod adb;
 mod audio;
 mod controller;
+mod drain;
 mod dsp;
 mod icon_draw;
 mod latency;

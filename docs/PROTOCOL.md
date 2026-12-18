@@ -85,6 +85,7 @@ gets no latency estimate):
 - `t_ph`: the phone's monotonic clock (us) when it replied. With the ping's
   send and receive times the PC estimates the clock offset NTP-style, using
   the lowest round trip of the last 16 pongs.
+- `f_mhz`: frequency of the phone's Wi-Fi link (for the PC UI: 2.4 / 5 / 6 GHz).
 - `cap_s`, `cap_t`: capture anchor. Sample index `cap_s` (u32, the index
   after the last chunk sent) was read from the microphone at phone time
   `cap_t` (us). The phone takes the earliest estimate over the last two

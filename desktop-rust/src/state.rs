@@ -132,6 +132,8 @@ pub struct Shared {
     pub rtt_ms: AtomicF32,
     /// Wi-Fi: estimated capture-to-output latency (ms), 0 while unknown.
     pub net_latency_ms: AtomicF32,
+    /// Wi-Fi: frequency (MHz) of the phone's Wi-Fi link, 0 if unknown.
+    pub phone_wifi_mhz: AtomicU32,
     /// Datagrams that were malformed or for no active session.
     pub udp_rejected: AtomicU64,
     pub underruns: AtomicU64,
@@ -192,6 +194,7 @@ impl Shared {
             net_late: AtomicU64::new(0),
             rtt_ms: AtomicF32::new(0.0),
             net_latency_ms: AtomicF32::new(0.0),
+            phone_wifi_mhz: AtomicU32::new(0),
             udp_rejected: AtomicU64::new(0),
             underruns: AtomicU64::new(0),
             overflow_drops: AtomicU64::new(0),

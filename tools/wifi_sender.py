@@ -12,7 +12,8 @@ Impairments (all applied on the sending side, before the packet leaves):
   --burst-len N       ... whose mean length is N packets
   --jitter MS         add a random delay of 0..MS ms to each packet (reorders)
   --spike-ms MS       every --spike-every seconds, hold all packets for MS ms
-                      (like a Wi-Fi stall) and then release them at once
+                      (like a Wi-Fi stall) and then release them at once;
+                      --spike-count N makes it N stalls --spike-spacing ms apart
   --duplicate P       send P % of packets twice
   --drift-ppm PPM     phone clock runs fast (+) or slow (-)
 
@@ -67,6 +68,10 @@ def main() -> int:
     ap.add_argument("--jitter", type=float, default=0.0)
     ap.add_argument("--spike-ms", type=float, default=0.0)
     ap.add_argument("--spike-every", type=float, default=5.0)
+    ap.add_argument("--spike-count", type=int, default=1,
+                    help="stalls per event, e.g. 13 to mimic a Wi-Fi scan cluster")
+    ap.add_argument("--spike-spacing", type=float, default=200.0,
+                    help="ms between the starts of stalls within one event")
     ap.add_argument("--duplicate", type=float, default=0.0)
     ap.add_argument("--drift-ppm", type=float, default=0.0)
     ap.add_argument("--seed", type=int, default=1)
@@ -187,8 +192,11 @@ def main() -> int:
                     t = now - start
                     period = args.spike_every
                     into = t % period
-                    if period - args.spike_ms / 1000 <= into:
-                        delay += period - into  # held until the spike ends
+                    for c in range(args.spike_count):
+                        end = period - c * args.spike_spacing / 1000
+                        if end - args.spike_ms / 1000 <= into < end:
+                            delay += end - into  # held until this stall ends
+                            break
                 copies = 2 if rng.random() < args.duplicate / 100 else 1
                 with qlock:
                     for _ in range(copies):

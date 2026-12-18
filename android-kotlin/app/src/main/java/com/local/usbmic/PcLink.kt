@@ -4,6 +4,8 @@ import android.content.Context
 import android.net.ConnectivityManager
 import android.net.Network
 import android.net.NetworkCapabilities
+import android.net.wifi.WifiInfo
+import android.net.wifi.WifiManager
 import android.os.Build
 import android.os.SystemClock
 import android.util.Log
@@ -96,6 +98,8 @@ class UsbLink private constructor(private val socket: Socket) : PcLink {
  * ping/pong, PC reports, config changes) and UDP audio datagrams.
  */
 class WifiLink private constructor(
+    private val context: Context,
+    private val network: Network?,
     private val ctl: Socket,
     private val udp: DatagramSocket,
     private val sessionId: Int,
@@ -132,6 +136,9 @@ class WifiLink private constructor(
                         val pong = JSONObject().put("t", "pong").put("t_pc", m.getLong("t_pc"))
                         clock.anchor()?.let { (s, t) -> pong.put("cap_s", s).put("cap_t", t) }
                         pong.put("t_ph", CaptureClock.nowUs())
+                        val mhz = wifiMhz(context, network)
+                        UsbMicState.wifiMhz.value = mhz
+                        if (mhz > 0) pong.put("f_mhz", mhz)
                         writeControl(pong)
                     }
                     "report" -> UsbMicState.netReport.value = NetReport(
@@ -189,6 +196,7 @@ class WifiLink private constructor(
         runCatching { udp.close() }
         runCatching { ctl.close() }
         UsbMicState.netReport.value = null
+        UsbMicState.wifiMhz.value = 0
     }
 
     companion object {
@@ -230,7 +238,7 @@ class WifiLink private constructor(
                     throw e
                 }
                 return WifiLink(
-                    s, udp, reply.getLong("session_id").toInt(), cfg.optBoolean("redundancy"),
+                    context.applicationContext, net, s, udp, reply.getLong("session_id").toInt(), cfg.optBoolean("redundancy"),
                     reply.optString("pc_name", host), sampleRate / 100,
                 )
             } catch (e: Exception) {
@@ -247,6 +255,19 @@ class WifiLink private constructor(
             return if (caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) ||
                 caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET)
             ) n else null
+        }
+
+        /** Frequency (MHz) of the Wi-Fi connection on [network], 0 if unknown. */
+        @Suppress("DEPRECATION") // connectionInfo: fallback for API 28 and redacted transportInfo
+        fun wifiMhz(context: Context, network: Network?): Int {
+            if (Build.VERSION.SDK_INT >= 29 && network != null) {
+                val cm = context.getSystemService(ConnectivityManager::class.java)
+                val info = cm?.getNetworkCapabilities(network)?.transportInfo as? WifiInfo
+                val f = info?.frequency ?: -1
+                if (f > 0) return f
+            }
+            val wm = context.getSystemService(WifiManager::class.java) ?: return 0
+            return wm.connectionInfo?.frequency?.takeIf { it > 0 } ?: 0
         }
 
         fun deviceName(): String =

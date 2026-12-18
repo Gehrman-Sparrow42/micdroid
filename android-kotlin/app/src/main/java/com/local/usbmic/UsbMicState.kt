@@ -68,6 +68,9 @@ object UsbMicState {
     /** Latest PC report while streaming over Wi-Fi, else null. */
     val netReport = MutableStateFlow<NetReport?>(null)
 
+    /** Frequency (MHz) of the Wi-Fi link while streaming over Wi-Fi, 0 if unknown. */
+    val wifiMhz = MutableStateFlow(0)
+
     /**
      * True between the user pressing Start and Stop. Persisted so that, if the
      * system kills the process mid-session, opening the app resumes streaming.

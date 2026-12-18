@@ -208,9 +208,12 @@ impl Playout {
 /// Stalls (the network holds packets for ~100 ms, then releases them at
 /// once) are tracked as events. An isolated stall is left to the playout's
 /// stretching and kept out of the percentile: covering it would raise the
-/// target for the whole window plus the slow decay (~40 s of extra latency
-/// for one event). When stalls come often (`FREQUENT_STALLS` within
-/// `STALL_MEMORY_SECS`) they are included, so the buffer grows to absorb them.
+/// target for the whole window plus the decay. When stalls come often
+/// (`FREQUENT_STALLS` within `STALL_MEMORY_SECS`) and are still going on
+/// (one within `STALL_ONGOING_SECS`) they are included, so the buffer grows
+/// to absorb them. A cluster that ended (on the test phone: a ~2.6 s Wi-Fi
+/// location scan every ~2 minutes) stops counting a few seconds later
+/// instead of holding the target up for the whole window.
 pub struct JitterEstimator {
     rate: f64,
     base: Option<Instant>,
@@ -224,6 +227,8 @@ pub struct JitterEstimator {
     /// window once a second by `percentile_ms`.
     stall_above: Option<f64>,
     in_stall: bool,
+    /// Arrival time (s) of the last stalled packet.
+    last_stalled: Option<f64>,
 }
 
 impl JitterEstimator {
@@ -232,6 +237,7 @@ impl JitterEstimator {
     /// A packet is stalled when it is this much later than the p95 delay.
     const STALL_MARGIN_S: f64 = 0.020;
     pub const FREQUENT_STALLS: usize = 3;
+    const STALL_ONGOING_SECS: f64 = 3.0;
 
     pub fn new(rate: u32) -> Self {
         Self {
@@ -243,6 +249,7 @@ impl JitterEstimator {
             stalls: VecDeque::new(),
             stall_above: None,
             in_stall: false,
+            last_stalled: None,
         }
     }
 
@@ -260,6 +267,9 @@ impl JitterEstimator {
         if stalled && !self.in_stall {
             self.stalls.push_back(t);
         }
+        if stalled {
+            self.last_stalled = Some(t);
+        }
         self.in_stall = stalled;
         self.samples.push_back((t, transit, stalled));
         while self.samples.front().is_some_and(|&(t0, _, _)| t - t0 > Self::WINDOW_SECS) {
@@ -275,9 +285,16 @@ impl JitterEstimator {
         self.stalls.len()
     }
 
+    /// Whether a packet was stalled within the last `STALL_ONGOING_SECS`.
+    pub fn stall_ongoing(&self) -> bool {
+        let now = self.samples.back().map_or(0.0, |&(t, _, _)| t);
+        self.last_stalled.is_some_and(|t| now - t < Self::STALL_ONGOING_SECS)
+    }
+
     /// Percentile `q` (0..=1) of the delay variation in ms (0 with too few
     /// samples). `q = 1.0` is the largest delay in the window. Stalled
-    /// packets count only if `with_stalls` or stalls are frequent.
+    /// packets count only if `with_stalls`, or stalls are frequent and still
+    /// going on.
     /// Also refreshes the stall threshold (call about once a second).
     pub fn percentile_ms(&mut self, q: f64, with_stalls: bool) -> f32 {
         if self.samples.len() < 20 {
@@ -285,14 +302,14 @@ impl JitterEstimator {
         }
         let min = self.samples.iter().map(|&(_, d, _)| d).fold(f64::INFINITY, f64::min);
         let mut all: Vec<f64> = self.samples.iter().map(|&(_, d, _)| d - min).collect();
-        let p95 = nth(&mut all, 0.95);
-        self.stall_above = Some(min + p95 + Self::STALL_MARGIN_S);
-        if with_stalls || self.stalls.len() >= Self::FREQUENT_STALLS {
-            return (nth(&mut all, q) * 1000.0) as f32;
-        }
         let mut calm: Vec<f64> =
             self.samples.iter().filter(|&&(_, _, stalled)| !stalled).map(|&(_, d, _)| d - min).collect();
-        if calm.is_empty() {
+        // The stall threshold comes from the calm packets only, so it does
+        // not climb while a long cluster fills the window.
+        let base = if calm.is_empty() { nth(&mut all, 0.95) } else { nth(&mut calm, 0.95) };
+        self.stall_above = Some(min + base + Self::STALL_MARGIN_S);
+        let ongoing = self.stall_ongoing();
+        if calm.is_empty() || with_stalls || (ongoing && self.stalls.len() >= Self::FREQUENT_STALLS) {
             return (nth(&mut all, q) * 1000.0) as f32;
         }
         (nth(&mut calm, q) * 1000.0) as f32
@@ -497,5 +514,34 @@ mod tests {
         assert!(j.recent_stalls() >= JitterEstimator::FREQUENT_STALLS);
         let p = j.percentile_ms(0.99, false);
         assert!(p > 80.0, "p99 {p}");
+    }
+
+    #[test]
+    fn a_finished_stall_cluster_stops_counting() {
+        let t0 = Instant::now();
+        let mut j = JitterEstimator::new(48000);
+        let mut during = 0.0;
+        // 13 stalls of 100 ms, 200 ms apart (a Wi-Fi scan), then calm.
+        for i in 0..900u32 {
+            let ms = i as u64 * 10;
+            let t = t0 + Duration::from_millis(ms + 3);
+            let in_scan = (2000..4600).contains(&ms);
+            let k = (ms % 200) / 10;
+            let held = if in_scan && k < 10 { (10 - k) * 10 } else { 0 };
+            j.on_packet(i * 480, t + Duration::from_millis(held));
+            if i % 50 == 49 {
+                let p = j.percentile_ms(0.99, false);
+                if ms == 4490 {
+                    during = p;
+                }
+            }
+        }
+        assert!(during > 80.0, "during the scan {during}");
+        // 4.4 s after the last stall: still in the 10 s window, but no longer
+        // counted. Only the short tails of the stalls (10-20 ms, under the
+        // stall threshold) remain.
+        let after = j.percentile_ms(0.99, false);
+        assert!(after <= 25.0, "after the scan {after}");
+        assert!(j.percentile_ms(1.0, true) > 90.0);
     }
 }
