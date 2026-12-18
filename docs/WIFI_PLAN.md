@@ -1,6 +1,6 @@
 # Wi-Fi Desteği: Tasarım ve Uygulama Planı
 
-> Durum: **Faz 0, 1 ve 2'nin ölçüm kısmı uygulandı** (bkz. §14); Faz 2 kabul testi (5 GHz, ekran kapalı 30 dk) bekliyor. Faz 3-6 bekliyor. Hedef sürüm: protokol v2, masaüstü 0.3, Android 0.3.
+> Durum: **Faz 0, 1 ve 2'nin ölçüm kısmı uygulandı** (bkz. §14). Faz 2 kabul testi 5 GHz'de yapıldı, kısmen geçti (ekran 30 dk kesintisiz kapalı kalmadı, Dengeli'de p95 gecikme hedefin üstünde). Faz 3-6 bekliyor. Hedef sürüm: protokol v2, masaüstü 0.3, Android 0.3.
 > Kararlar: gecikme ön ayarları seçilebilir (§6.5), QR eşleştirme ilk sürümde var (§4.4),
 > ham PCM Wi-Fi'da seçenek olarak kalıyor (§7).
 > Bu belge USB sürümünün (protokol v1, `docs/PROTOCOL.md`) üzerine kurulur; mevcut
@@ -504,3 +504,37 @@ Telefonla ilk ölçüm (POCO X6 Pro, 2.4 GHz kanal 12, ekran açık, Dengeli; PC
   router/PC sürücüsü. Tampon bunu karşılıyor (kayıp 0), ama gecikmeyi ~90 ms yukarı itiyor.
 - Aynı router'ın 5 GHz ağı (`Zyxel_35A1_5G`, 5200 MHz) telefonun menzilinde; kabul
   testi plana göre orada yapılmalı.
+
+### Faz 2 kabul testi (5 GHz, 18 Aralık 2026)
+
+Düzen: POCO X6 Pro `Zyxel_35A1_5G` (5200 MHz, 11ac, RSSI -62) -> router -> PC Wi-Fi (RZ616),
+Dengeli ön ayar. Log özetleri dakikada bir (`wifi so far`), telefon istatistikleri 5 sn'de bir.
+
+**Test 2 (22:01-22:32, asıl test).** Ekran 21 dk kapalı, ~10 dk açık kaldı (22:12-22:21 arası
+biri telefonu kullandı ya da bildirim uyandırdı); yani 30 dk kesintisiz ekran kapalı koşulu sağlanmadı.
+
+| Ölçüt | Sonuç (test aralığı) | Hedef |
+|---|---|---|
+| Paket boşluğu p99 | 14 ms | < 40 ms ✓ |
+| 40 ms üstü boşluk | 6 (30 dk) | - |
+| Tek yön gecikme | medyan 16, p95 18, p99 20 ms | - |
+| Gizlenen çerçeve | 34 / 180 030 (%0.02) | PLC < %0.5 ✓ |
+| Çıkış underrun | 0 | 0 ✓ |
+| Uçtan uca tahmin | medyan 63 ms; p95 126 ms (oturum boyu) | medyan ≤ 70 ✓, p95 ≤ 100 ✗ |
+| Telefon, ekran kapalı | kayıp 0, xrun 0, okuma boşluğu en fazla 32 ms | - |
+
+**Test 1 (21:02-21:37).** Ekran çoğunlukla açıktı, logcat tamponu veri kaybetti; ağ sonuçları
+aynı düzeyde (boşluk p99 14 ms, PLC %0.07) ama 21:27-21:28'de 3 çıkış underrun'ı oldu (nedeni loglanmadı).
+
+Bulgular:
+
+- **2.4 GHz'deki saniyede bir ~90 ms boşluk 5 GHz'de yok.** Kaynak 2.4 GHz tarafında
+  (en olası aday: telefonda radyo paylaşımı).
+- **5 GHz'de de birkaç dakikada bir ~100 ms takılma var** (her seferinde ~3 boşluk > 40 ms,
+  ~9 gizlenen çerçeve). Esnetme bunu kesintisiz karşılıyor, ama 90 ms'lik gizleme kısa bir
+  bozulma olarak duyulabilir; "duyulur kesinti yok" kulakla doğrulanmadı.
+- **p95 gecikmeyi takılma sonrası hedef yükselmesi bozuyor:** Dengeli son 10 sn'nin p99'unu
+  kullandığı için tek bir takılma hedefi ~135 ms'ye çıkarıyor; hedef 3 ms/sn düştüğü için
+  her takılma ~40 sn yüksek gecikme bırakıyor. Medyan 63 ms'de kalıyor.
+- Önerilen ayar (yapılmadı): tek başına bir takılmayı esnetmeye bırakıp hedefi ancak
+  takılmalar sıklaşınca yükseltmek (ör. p99 yerine p95, ya da 10 sn'de tek olayı hariç tutmak).
