@@ -142,6 +142,9 @@ class AudioStreamer(private val context: Context) {
                     break
                 }
                 use(l)
+                // After an unplug, Wi-Fi gets an immediate first try.
+                wifiFailures = 0
+                nextWifiTry = 0L
                 Log.i(TAG, "connected to PC: ${l.description}")
             } catch (e: IOException) {
                 if (UsbMicState.link.value != Link.MIC_ERROR) {

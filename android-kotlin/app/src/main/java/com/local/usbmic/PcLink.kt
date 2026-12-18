@@ -157,6 +157,8 @@ class WifiLink private constructor(
                         redundancy = m.getJSONObject("config").optBoolean("redundancy")
                         Log.i(TAG, "PC changed config: redundancy=$redundancy")
                     }
+                    // E.g. this phone was removed from the PC's paired list.
+                    "reject" -> failure = "PC ended the session: ${m.optString("reason")}"
                 }
             }
         } catch (e: Exception) {

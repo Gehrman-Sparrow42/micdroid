@@ -107,6 +107,10 @@ impl Pairings {
         self.state.lock().unwrap().pc_id.clone()
     }
 
+    pub fn contains(&self, device_id: &str) -> bool {
+        self.state.lock().unwrap().devices.iter().any(|d| d.id == device_id)
+    }
+
     pub fn key_for(&self, device_id: &str) -> Option<[u8; KEY_LEN]> {
         let s = self.state.lock().unwrap();
         let d = s.devices.iter().find(|d| d.id == device_id)?;
@@ -246,7 +250,9 @@ mod tests {
         p.touch("phone-0001", "Renamed");
         assert_eq!(p.list()[0].name, "Renamed");
         assert!(p.list()[0].last_seen > 0);
+        assert!(p.contains("phone-0001"));
         p.remove("phone-0001");
+        assert!(!p.contains("phone-0001"));
         assert_eq!(p.key_for("phone-0001"), None);
     }
 

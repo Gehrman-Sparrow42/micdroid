@@ -1,6 +1,6 @@
 # Wi-Fi Desteği: Tasarım ve Uygulama Planı
 
-> Durum: **Faz 0, 1, 2, 4 ve 5 uygulandı** (bkz. §14; QR eşleştirme yok, keşif mDNS yerine UDP yayını, USB v1'de kaldı). Faz 3 ve 6 bekliyor. Hedef sürüm: protokol v2, masaüstü 0.3, Android 0.3.
+> Durum: **Faz 0, 1, 2, 4, 5 uygulandı, Faz 6 kısa testlerle yapıldı** (bkz. §14; QR eşleştirme yok, keşif mDNS yerine UDP yayını, USB v1'de kaldı). Faz 3 (Opus) ölçümlere dayanarak ertelendi. Hedef sürüm: protokol v2, masaüstü 0.3, Android 0.3.
 > Kararlar: gecikme ön ayarları seçilebilir (§6.5), QR eşleştirme ilk sürümde var (§4.4),
 > ham PCM Wi-Fi'da seçenek olarak kalıyor (§7).
 > Bu belge USB sürümünün (protokol v1, `docs/PROTOCOL.md`) üzerine kurulur; mevcut
@@ -647,3 +647,41 @@ Kabul (telefonda, `adb kill-server` ile kablo çıkarma/takma benzetimi):
   geç fark edildi (kablo takılı kaldığı için adbd zaman aşımını bekliyor); gerçek çıkarmada
   `USB_STATE` hemen tetiklenmeli, **gerçek kablo çıkarma testi yapılamadı** (uzaktan). Plandaki
   "< 100 ms boşluk" ölçütü bu yüzden doğrulanmadı.
+
+### Faz 3 (Opus + FEC) ertelendi (19 Aralık 2026)
+
+Ölçümlere göre şimdilik gerekmiyor; bilinçli olarak sonraya bırakıldı:
+- 5 GHz'de paket kaybı %0 (Faz 2 ve sonraki tüm telefon testleri); FEC'in kurtaracağı kayıp yok.
+  Takılmalar kayıp değil gecikme (tarama kümeleri) ve onları FEC değil tampon karşılıyor.
+- Ham PCM 768 kbit/s; ev ağında önemsiz. Opus kodek gecikmesi (~5-7 ms) ve kalite kaybı ekler.
+- Kayıplı ağ için zaten "Kararlı" ön ayarındaki yedekli paket (redundancy) var.
+- Maliyet: iki tarafta libopus (PC'de C derlemesi, telefonda MediaCodec/NDK), yeni test yükü.
+Yeniden değerlendirme ölçütü: 5 GHz'de kalıcı > %1 kayıp ya da mobil erişim noktası/yoğun 2.4 GHz kullanımı.
+
+### Faz 6: sertleştirme, kısa testler (19 Aralık 2026)
+
+- **PC CPU hatası bulundu ve düzeltildi:** oturum döngüsü karar noktasından (çıkış geri çağrısından
+  2 ms önce) geri çağrı gelene kadar `recv_timeout(0)` ile boşa dönüyordu: bir çekirdeğin %12.45'i.
+  Artık her geri çağrı için tek karar; sonraki uyanma bir periyot sonra. Sonuç **%0.62**.
+  Loopback küme testinde (13 x 100 ms, 40 sn'de bir, 2 dk) önceki sonuçla aynı: medyan 74 ms,
+  underrun 0.
+- PC penceresinde **Remove** artık süren oturumu da 1 sn içinde kapatıyor (`reject` `not_paired`);
+  telefon kablo takılıysa yeniden eşleşir (kablo = güvenilen cihaz). Uçtan uca denenmedi.
+- Keşif yanıtı yalnızca özel/link-local/loopback adreslere (yansıtıcı olmasın).
+- Telefon: USB'ye her başarılı bağlantıdan sonra Wi-Fi geri çekilmesi sıfırlanıyor; kaydırırken
+  içerik durum çubuğunun altına girmiyor (öykünücüde EN/TR ekran görüntüsüyle doğrulandı).
+
+Ölçümler:
+- **20 dk ekran kapalı, 5 GHz, şifreli:** medyan 62 ms, **p95 69 ms**, en uzun paket boşluğu 38 ms,
+  gizleme %0.01, underrun 0, telefonda kayıp/xrun 0. Bu sürede tarama kümesi gelmedi.
+- **PC uygulaması yeniden başlatıldı:** telefon PC açıldıktan 1.3 sn sonra (keşifle) yeniden bağlandı.
+- **CPU (H6):** telefon USB %6.7, Wi-Fi %9.0 (tek çekirdek, ekran kapalı) -> Wi-Fi'ın ek yükü
+  **%2.3** (< %3 ✓). PC %0.62 (< %1 ✓). Taban yükün çoğu AAudio düşük gecikme yakalama yolu.
+- Yapılmadı: 2 saatlik test (kısa tutuldu), Wi-Fi kapat/aç (telefonda kayıtlı 2.4 GHz ağ var,
+  PIN yüzünden uzaktan düzeltilemezdi), PC uyku/uyanma, pil ölçümü (telefon kabloyla şarj oluyordu),
+  gerçek kablo çıkarma.
+
+H1-H6 durumu: H1 ✓ (20 dk ekran kapalı, kesinti yok; 30 dk koşusu tarama kümeli olanlarda da
+gizleme < %0.5), H2 ✓ tarama yokken (p95 69 ms), tarama kümeleri 2 dk'da bir gelirse p95 ~140 ms,
+H3 ✓ (USB ile otomatik eşleşme, IP'siz bulma), H4 ✓ (eşleşmesiz red, AES-GCM, tekrar penceresi),
+H5 ✓ (USB yolu değişmedi, v1), H6 ✓ (yukarıda).

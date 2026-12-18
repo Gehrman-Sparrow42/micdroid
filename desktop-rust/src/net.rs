@@ -295,6 +295,14 @@ pub fn spawn_udp(shared: Arc<Shared>, route: Arc<UdpRoute>) {
 
 /// Tell a phone looking for PC apps (a `PMD2` broadcast) who we are.
 fn answer_discovery(sock: &UdpSocket, body: &[u8], from: SocketAddr, shared: &Shared) {
+    // Local network only: never tell the internet (or act as a reflector).
+    let local = match from.ip() {
+        std::net::IpAddr::V4(ip) => ip.is_private() || ip.is_link_local() || ip.is_loopback(),
+        std::net::IpAddr::V6(_) => false,
+    };
+    if !local {
+        return;
+    }
     let is_discover = serde_json::from_slice::<serde_json::Value>(body)
         .is_ok_and(|v| v.get("t").and_then(|t| t.as_str()) == Some("discover"));
     if !is_discover {
@@ -538,7 +546,7 @@ pub fn run_session(
             })?;
 
         let _timer = HighResTimer::new();
-        session_loop(&mut stream, &rx, rate, shared, prod, &mut config)
+        session_loop(&mut stream, &rx, rate, &device_id, shared, prod, &mut config)
     })();
     route.clear(session_id);
     let rejected = shared.udp_rejected.load(Ordering::Relaxed) - rejected_before;
@@ -559,6 +567,7 @@ fn session_loop(
     stream: &mut TcpStream,
     rx: &Receiver<Event>,
     rate: u32,
+    device_id: &str,
     shared: &Shared,
     prod: &mut HeapProd<f32>,
     config: &mut StreamConfig,
@@ -582,6 +591,8 @@ fn session_loop(
     let mut next_summary = start + SUMMARY_EVERY;
     // Concealment starts once the buffer has filled up to the target once.
     let mut primed = false;
+    // Decision point already handled (us): one decision per output callback.
+    let mut decided_at: Option<u64> = None;
     shared.net_jitter_ms.set(0.0);
 
     loop {
@@ -591,7 +602,14 @@ fn session_loop(
         // next output callback (the concealment decision point).
         let now = Instant::now();
         let mut wake = next_tick;
-        let decide_at = decision_point_us(shared);
+        // Once this callback's decision is made, the next one is a period
+        // later; without this the loop spun (wait 0) from the decision point
+        // until the callback ran, ~10-20 % of a core.
+        let period_us = shared.cb_period_us.get() as u64;
+        let decide_at = decision_point_us(shared).map(|at| match decided_at {
+            Some(done) if at <= done => done + period_us,
+            _ => at,
+        });
         if primed && playout.waiting() {
             if let Some(at) = decide_at {
                 let wait_us = at.saturating_sub(crate::state::mono_us());
@@ -647,6 +665,7 @@ fn session_loop(
             primed = true;
         }
         if primed && decide_at.is_some_and(|at| crate::state::mono_us() >= at) {
+            decided_at = decide_at;
             // The next callback is due in about DECISION_LEAD and the frame it
             // needs is late or lost: conceal it rather than let the output
             // underrun (an underrun re-buffers to the full target).
@@ -678,6 +697,11 @@ fn session_loop(
             if now.duration_since(last_control) > CONTROL_TIMEOUT {
                 meter.log_summary(start.elapsed(), "session", &playout, emitted, drain.dropped, shared.underruns.load(Ordering::Relaxed));
                 bail!("no control messages for {CONTROL_TIMEOUT:?}");
+            }
+            if !shared.pairings.contains(device_id) {
+                // Removed in the PC window: revoke now, not at the next connect.
+                meter.log_summary(start.elapsed(), "session", &playout, emitted, drain.dropped, shared.underruns.load(Ordering::Relaxed));
+                return Err(reject(stream, Some("not_paired"), "this phone was removed from the PC's paired phones"));
             }
             if now >= next_summary {
                 next_summary += SUMMARY_EVERY;

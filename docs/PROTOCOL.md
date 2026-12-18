@@ -107,6 +107,7 @@ During the session:
 | `report` | PC -> phone | every 1 s | `loss_pct`, `late`, `concealed`, `recovered`, `jitter_ms`, `target_ms`, `rtt_ms`, `latency_ms`, `gap_ms` |
 | `config` | PC -> phone | when the latency preset changes | `config` (same shape as in `welcome`) |
 | `bye` | either | on clean shutdown | |
+| `reject` | PC -> phone | the phone was removed from the PC's paired list | `reason`, `code`: `not_paired`; the PC then closes the session |
 
 Latency measurement fields in `pong` (all optional; a phone without them
 gets no latency estimate):
@@ -128,6 +129,15 @@ unknown) and `gap_ms` the largest gap between packet arrivals in the last
 
 Either side treats 3-4 s without any control message as a dead link. The
 phone reconnects 1 s after any failure; a new session replaces the old one.
+
+### Discovery
+
+The phone broadcasts `PMD2` + `{"t":"discover","device_id":"..."}` to UDP
+port 5001 (255.255.255.255 and the subnet broadcast) and, without an answer,
+sends the same datagram to each address of its subnet (at most 1024). Each PC
+app with Wi-Fi on answers senders with a private, link-local or loopback
+address: `PMD2` + `{"t":"here","pc_id":"...","pc_name":"..."}`. The phone
+prefers PCs it is paired with and saves the address that worked.
 
 ## 2. Audio datagram (UDP, PC port from `welcome`)
 
