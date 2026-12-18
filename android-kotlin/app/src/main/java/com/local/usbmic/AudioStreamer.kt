@@ -1,10 +1,14 @@
 package com.local.usbmic
 
+import android.content.BroadcastReceiver
 import android.content.Context
+import android.content.Intent
+import android.content.IntentFilter
 import android.os.PowerManager
 import android.os.Process
 import android.os.SystemClock
 import android.util.Log
+import androidx.core.content.ContextCompat
 import java.io.IOException
 
 /**
@@ -24,15 +28,32 @@ class AudioStreamer(private val context: Context) {
     private var thread: Thread? = null
     private var connector: Thread? = null
 
+    /**
+     * Cable unplugged: drop the USB link right away so [Connection.AUTO] moves
+     * to Wi-Fi now, instead of when a write finally fails.
+     */
+    private val usbState = object : BroadcastReceiver() {
+        override fun onReceive(c: Context, intent: Intent) {
+            if (intent.getBooleanExtra("connected", true)) return
+            val l = link
+            if (l is UsbLink && l.alive) {
+                Log.i(TAG, "USB cable unplugged")
+                l.close()
+            }
+        }
+    }
+
     fun start() {
         if (running) return
         running = true
+        ContextCompat.registerReceiver(context, usbState, IntentFilter(ACTION_USB_STATE), ContextCompat.RECEIVER_NOT_EXPORTED)
         thread = Thread(::run, "usbmic-audio").apply { start() }
         connector = Thread(::connectLoop, "usbmic-connect").apply { start() }
     }
 
     fun stop() {
         running = false
+        runCatching { context.unregisterReceiver(usbState) }
         connector?.interrupt()
         link?.close() // unblocks a pending write
         thread?.join(2000)
@@ -44,52 +65,83 @@ class AudioStreamer(private val context: Context) {
         UsbMicState.link.value = Link.STOPPED
     }
 
-    /** Keeps [link] connected to the PC with the current settings. */
+    /**
+     * Keeps [link] connected to the PC with the current settings. In
+     * [Connection.AUTO] the cable wins: USB when the adb tunnel answers,
+     * otherwise Wi-Fi, and a Wi-Fi link moves to USB as soon as the cable is
+     * plugged in (the PC hands the stream over to the newer connection).
+     */
     private fun connectLoop() {
         var params: Pair<Connection, String>? = null
         var usbPairTried = false
+        var lastUsbProbe = 0L
+        var wifiFailures = 0
+        var nextWifiTry = 0L
         while (running) {
             val want = UsbMicState.connection.value to UsbMicState.pcHost.value.trim()
             val current = link
             if (current != null && current.alive && want == params) {
+                val now = SystemClock.elapsedRealtime()
+                if (want.first == Connection.AUTO && current is WifiLink && now - lastUsbProbe >= USB_PROBE_MS) {
+                    lastUsbProbe = now
+                    val usb = runCatching { UsbLink.connect(SAMPLE_RATE) }.getOrNull()
+                    if (usb != null) {
+                        use(usb)
+                        current.close()
+                        Log.i(TAG, "cable plugged in: switched to USB")
+                        continue
+                    }
+                }
                 if (!sleep(200)) break
                 continue
             }
             if (current != null) {
                 current.close()
                 link = null
+                UsbMicState.transport.value = null
                 if (!current.alive && want == params) Log.i(TAG, "PC connection lost")
             }
             if (UsbMicState.link.value != Link.MIC_ERROR) UsbMicState.link.value = Link.CONNECTING
+            if (want != params) {
+                wifiFailures = 0
+                nextWifiTry = 0L
+            }
             params = want
             try {
-                val l = when (want.first) {
-                    Connection.USB -> UsbLink.connect(SAMPLE_RATE).also {
-                        // Pair on the side, so Wi-Fi works later without a cable.
-                        if (!usbPairTried && Pairing.pcNames(context).isEmpty()) {
-                            usbPairTried = true
-                            tryPairOverUsb()
+                val usbFirst = want.first == Connection.AUTO
+                val l = if (want.first == Connection.USB) {
+                    connectUsb(usbPairTried).also { usbPairTried = true }
+                } else {
+                    val usb = if (usbFirst) runCatching { connectUsb(usbPairTried) }.getOrNull() else null
+                    if (usb != null) {
+                        usbPairTried = true
+                        usb
+                    } else {
+                        // Each failed Wi-Fi attempt may include a discovery sweep:
+                        // back off (1, 2, 4, 8 s) while USB is still tried every second.
+                        if (SystemClock.elapsedRealtime() < nextWifiTry) throw IOException(UsbMicState.errorMessage.value ?: "")
+                        try {
+                            val (w, host) = connectWifi(want.second)
+                            wifiFailures = 0
+                            if (host != want.second) {
+                                // Found by discovery: remember it as the address to try first.
+                                UsbMicState.pcHost.value = host
+                                UsbMicState.save(context)
+                                params = want.first to host
+                            }
+                            w
+                        } catch (e: IOException) {
+                            wifiFailures++
+                            nextWifiTry = SystemClock.elapsedRealtime() + (1000L shl minOf(wifiFailures - 1, 3))
+                            throw e
                         }
-                    }
-                    Connection.WIFI -> {
-                        val (l, host) = connectWifi(want.second)
-                        if (host != want.second) {
-                            // Found by discovery: remember it as the address to try first.
-                            UsbMicState.pcHost.value = host
-                            UsbMicState.save(context)
-                            params = Connection.WIFI to host
-                        }
-                        l
                     }
                 }
                 if (!running) {
                     l.close()
                     break
                 }
-                freshLink = true
-                link = l
-                UsbMicState.errorMessage.value = null
-                if (UsbMicState.link.value != Link.MIC_ERROR) UsbMicState.link.value = Link.STREAMING
+                use(l)
                 Log.i(TAG, "connected to PC: ${l.description}")
             } catch (e: IOException) {
                 if (UsbMicState.link.value != Link.MIC_ERROR) {
@@ -97,11 +149,28 @@ class AudioStreamer(private val context: Context) {
                     // Wi-Fi errors are worth showing (wrong address, firewall);
                     // USB "connection refused" just means no tunnel yet.
                     UsbMicState.errorMessage.value =
-                        if (want.first == Connection.WIFI) e.message ?: e.toString() else null
+                        if (want.first != Connection.USB) e.message?.ifEmpty { null } else null
                 }
                 if (!sleep(RETRY_MS)) break
             }
         }
+        UsbMicState.transport.value = null
+    }
+
+    /** Make [l] the link the audio thread sends to. */
+    private fun use(l: PcLink) {
+        freshLink = true
+        link = l
+        UsbMicState.transport.value = if (l is WifiLink) Connection.WIFI else Connection.USB
+        UsbMicState.errorMessage.value = null
+        if (UsbMicState.link.value != Link.MIC_ERROR) UsbMicState.link.value = Link.STREAMING
+    }
+
+    /** USB link; pairs on the side once if the phone has no pairing, so Wi-Fi works later without a cable. */
+    private fun connectUsb(pairTried: Boolean): UsbLink {
+        val l = UsbLink.connect(SAMPLE_RATE)
+        if (!pairTried && Pairing.pcNames(context).isEmpty()) tryPairOverUsb()
+        return l
     }
 
     /**
@@ -255,5 +324,9 @@ class AudioStreamer(private val context: Context) {
         const val SAMPLE_RATE = 48_000
         private const val TAG = "UsbMic"
         private const val RETRY_MS = 1000L
+        /** How often [Connection.AUTO] checks for the cable while on Wi-Fi. */
+        private const val USB_PROBE_MS = 3000L
+        /** Sticky system broadcast with the cable state (extra `connected`); not in the public SDK constants. */
+        private const val ACTION_USB_STATE = "android.hardware.usb.action.USB_STATE"
     }
 }

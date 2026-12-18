@@ -21,6 +21,8 @@ enum class Link {
 
 /** How the phone reaches the PC. */
 enum class Connection {
+    /** USB while the cable's tunnel works, otherwise Wi-Fi; switches on plug/unplug. */
+    AUTO,
     /** `adb reverse` tunnel over the USB cable (protocol v1). */
     USB,
     /** Directly over the local network (protocol v2: TCP control + UDP audio). */
@@ -68,6 +70,9 @@ object UsbMicState {
     /** Latest PC report while streaming over Wi-Fi, else null. */
     val netReport = MutableStateFlow<NetReport?>(null)
 
+    /** The link in use (USB or WIFI), null while not connected. */
+    val transport = MutableStateFlow<Connection?>(null)
+
     /** Frequency (MHz) of the Wi-Fi link while streaming over Wi-Fi, 0 if unknown. */
     val wifiMhz = MutableStateFlow(0)
 
@@ -87,7 +92,7 @@ object UsbMicState {
             .getOrDefault(SourceMode.VOICE)
         wantStreaming = p.getBoolean("want_streaming", false)
         connection.value = runCatching { Connection.valueOf(p.getString("connection", null) ?: "") }
-            .getOrDefault(Connection.USB)
+            .getOrDefault(Connection.AUTO)
         pcHost.value = p.getString("pc_host", "") ?: ""
     }
 

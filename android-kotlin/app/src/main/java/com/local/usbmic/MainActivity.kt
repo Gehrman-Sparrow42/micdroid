@@ -106,7 +106,7 @@ class MainActivity : ComponentActivity() {
      * Optional extras, handy from a PC shortcut or adb:
      *   adb shell am start -n com.local.usbmic/.MainActivity --es source VOICE --ez start true
      *   adb shell am start -n com.local.usbmic/.MainActivity --es connection WIFI --es host 192.168.1.20
-     * `source` = VOICE | MIC | RAW, `connection` = USB | WIFI, `host` = PC
+     * `source` = VOICE | MIC | RAW, `connection` = AUTO | USB | WIFI, `host` = PC
      * address for Wi-Fi, `start` = true to start streaming (only if the
      * microphone permission was already granted).
      */
@@ -177,6 +177,7 @@ private fun UsbMicScreen() {
     val pcHost by UsbMicState.pcHost.collectAsStateWithLifecycle()
     val report by UsbMicState.netReport.collectAsStateWithLifecycle()
     val wifiMhz by UsbMicState.wifiMhz.collectAsStateWithLifecycle()
+    val transport by UsbMicState.transport.collectAsStateWithLifecycle()
     val running = link != Link.STOPPED
     var localNetworkDenied by remember { mutableStateOf(false) }
 
@@ -208,7 +209,7 @@ private fun UsbMicScreen() {
         val needed = buildList {
             add(Manifest.permission.RECORD_AUDIO)
             if (Build.VERSION.SDK_INT >= 33) add(Manifest.permission.POST_NOTIFICATIONS)
-            if (Build.VERSION.SDK_INT >= 37 && UsbMicState.connection.value == Connection.WIFI) {
+            if (Build.VERSION.SDK_INT >= 37 && UsbMicState.connection.value != Connection.USB) {
                 add(MainActivity.PERMISSION_LOCAL_NETWORK)
             }
         }.filter { ContextCompat.checkSelfPermission(ctx, it) != PackageManager.PERMISSION_GRANTED }
@@ -227,7 +228,7 @@ private fun UsbMicScreen() {
         ) {
             Text(stringResource(R.string.app_name), fontSize = 28.sp, fontWeight = FontWeight.SemiBold)
 
-            StatusCard(link, error, connection, report, wifiMhz)
+            StatusCard(link, error, connection, transport, report, wifiMhz)
 
             Button(
                 onClick = ::onStartStop,
@@ -248,7 +249,7 @@ private fun UsbMicScreen() {
             if (permissionDenied) {
                 Text(stringResource(R.string.permission_denied), color = MaterialTheme.colorScheme.error)
             }
-            if (localNetworkDenied && connection == Connection.WIFI) {
+            if (localNetworkDenied && connection != Connection.USB) {
                 Text(stringResource(R.string.local_network_denied), color = MaterialTheme.colorScheme.error)
             }
 
@@ -281,13 +282,24 @@ private fun UsbMicScreen() {
                         ) {
                             Text(
                                 stringResource(
-                                    if (mode == Connection.USB) R.string.connection_usb else R.string.connection_wifi,
+                                    when (mode) {
+                                        Connection.AUTO -> R.string.connection_auto
+                                        Connection.USB -> R.string.connection_usb
+                                        Connection.WIFI -> R.string.connection_wifi
+                                    },
                                 ),
                             )
                         }
                     }
                 }
-                if (connection == Connection.WIFI) {
+                if (connection == Connection.AUTO) {
+                    Text(
+                        stringResource(R.string.connection_auto_hint),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+                if (connection != Connection.USB) {
                     OutlinedTextField(
                         value = pcHost,
                         onValueChange = {
@@ -344,7 +356,14 @@ private fun UsbMicScreen() {
 }
 
 @Composable
-private fun StatusCard(link: Link, error: String?, connection: Connection, report: NetReport?, wifiMhz: Int) {
+private fun StatusCard(
+    link: Link,
+    error: String?,
+    connection: Connection,
+    transport: Connection?,
+    report: NetReport?,
+    wifiMhz: Int,
+) {
     val color = when (link) {
         Link.STREAMING -> GREEN
         Link.CONNECTING, Link.NO_PC -> AMBER
@@ -362,25 +381,42 @@ private fun StatusCard(link: Link, error: String?, connection: Connection, repor
                     style = MaterialTheme.typography.titleMedium,
                     modifier = Modifier.weight(1f),
                 )
-                if (connection == Connection.WIFI && link == Link.STREAMING && wifiMhz > 0) {
-                    BandLabel(wifiMhz)
+                if (link == Link.STREAMING) {
+                    when {
+                        transport == Connection.WIFI && wifiMhz > 0 -> BandLabel(wifiMhz)
+                        transport == Connection.USB -> Text(
+                            stringResource(R.string.connection_usb),
+                            style = MaterialTheme.typography.labelLarge,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
                 }
             }
-            val wifi = connection == Connection.WIFI
             val hint = when (link) {
-                Link.NO_PC, Link.CONNECTING ->
-                    stringResource(if (wifi) R.string.hint_no_pc_wifi else R.string.hint_no_pc)
+                Link.NO_PC, Link.CONNECTING -> stringResource(
+                    when (connection) {
+                        Connection.AUTO -> R.string.hint_no_pc_auto
+                        Connection.USB -> R.string.hint_no_pc
+                        Connection.WIFI -> R.string.hint_no_pc_wifi
+                    },
+                )
                 Link.MIC_ERROR -> error ?: ""
                 Link.STREAMING -> stringResource(R.string.hint_streaming)
-                Link.STOPPED -> stringResource(if (wifi) R.string.hint_stopped_wifi else R.string.hint_stopped)
+                Link.STOPPED -> stringResource(
+                    when (connection) {
+                        Connection.AUTO -> R.string.hint_stopped_auto
+                        Connection.USB -> R.string.hint_stopped
+                        Connection.WIFI -> R.string.hint_stopped_wifi
+                    },
+                )
             }
             if (hint.isNotEmpty()) {
                 Text(hint, style = MaterialTheme.typography.bodySmall, color = secondary)
             }
-            if (wifi && link == Link.NO_PC && !error.isNullOrEmpty()) {
+            if (connection != Connection.USB && link == Link.NO_PC && !error.isNullOrEmpty()) {
                 Text(error, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error)
             }
-            if (wifi && link == Link.STREAMING) {
+            if (transport == Connection.WIFI && link == Link.STREAMING) {
                 if (wifiMhz in 1..2999) {
                     Text(
                         stringResource(R.string.band_24_hint),

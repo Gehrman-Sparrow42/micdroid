@@ -67,7 +67,9 @@ class MicForegroundService : Service() {
         scope.launch {
             // Keep the Wi-Fi radio out of power save while streaming over
             // Wi-Fi; otherwise packets leave in bursts with the screen off.
-            UsbMicState.connection.collect { setWifiLock(it == Connection.WIFI) }
+            combine(UsbMicState.connection, UsbMicState.transport) { c, t -> c == Connection.WIFI || t == Connection.WIFI }
+                .distinctUntilChanged()
+                .collect { setWifiLock(it) }
         }
         UsbMicState.setWantStreaming(this, true)
 

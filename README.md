@@ -116,12 +116,15 @@ You can lock the phone; streaming continues.
 
 1. In the PC window, turn on **Allow Wi-Fi connections**.
 2. Pair the phone once: connect it with the USB cable (as in
-   [Getting started](#getting-started)), choose **Wi-Fi** under Connection,
-   and press **Start**. The phone pairs through the cable by itself; the PC
+   [Getting started](#getting-started)), choose **Auto** or **Wi-Fi** under
+   Connection, and press **Start**. The phone pairs through the cable by itself; the PC
    window lists it under **Paired phones**.
 3. From then on the cable is not needed: press **Start** on the same network
    and the phone finds the PC by itself. Leave the address field empty, or
    type the address the PC window shows if finding it fails.
+   In **Auto** (the default) the phone streams over the cable while it is
+   plugged in, moves to Wi-Fi when you unplug it, and back to USB within a
+   few seconds of plugging it in again.
 4. If the phone cannot connect, the Windows network profile is probably
    "Public". Set it to "Private" or allow USB Mic in Windows Firewall
    (TCP 5000, UDP 5001).
@@ -284,10 +287,10 @@ reply lets the phone tell a running PC app apart from an idle tunnel. See
 
 ## Roadmap
 
-Wi-Fi phases 1, 2 and 4 are in: UDP with latency presets, latency
-measurement, pairing over USB with encrypted audio, and automatic discovery.
-Next: Opus with FEC, pairing by QR code, and automatic switching between USB
-and Wi-Fi. Raw PCM stays available as an option. See
+Wi-Fi phases 1, 2, 4 and 5 are in: UDP with latency presets, latency
+measurement, pairing over USB with encrypted audio, automatic discovery, and
+the **Auto** connection mode (USB while the cable is in, Wi-Fi otherwise).
+Next: Opus with FEC and pairing by QR code. Raw PCM stays available as an option. See
 [docs/WIFI_PLAN.md](docs/WIFI_PLAN.md).
 
 ## License

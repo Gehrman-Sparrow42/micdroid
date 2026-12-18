@@ -1,6 +1,6 @@
 # Wi-Fi Desteği: Tasarım ve Uygulama Planı
 
-> Durum: **Faz 0, 1, 2 ve 4 uygulandı** (bkz. §14; Faz 4'te QR eşleştirme yok, keşif mDNS yerine UDP yayını). Faz 3, 5 ve 6 bekliyor. Hedef sürüm: protokol v2, masaüstü 0.3, Android 0.3.
+> Durum: **Faz 0, 1, 2, 4 ve 5 uygulandı** (bkz. §14; QR eşleştirme yok, keşif mDNS yerine UDP yayını, USB v1'de kaldı). Faz 3 ve 6 bekliyor. Hedef sürüm: protokol v2, masaüstü 0.3, Android 0.3.
 > Kararlar: gecikme ön ayarları seçilebilir (§6.5), QR eşleştirme ilk sürümde var (§4.4),
 > ham PCM Wi-Fi'da seçenek olarak kalıyor (§7).
 > Bu belge USB sürümünün (protokol v1, `docs/PROTOCOL.md`) üzerine kurulur; mevcut
@@ -625,3 +625,25 @@ Kabul:
   yanıtsız kaldı; unicast tarama bu yüzden eklendi. ✓
 - Gerçek telefon: kurulumdan sonra ilk Başlat'ta `not_paired` -> USB ile eşleşme (130 ms) ->
   şifreli oturum. PC ve telefon aynı Python test vektörlerini geçiyor (`known_answers`, `CryptoTest`).
+
+### Faz 5: USB/Wi-Fi otomatik geçiş (19 Aralık 2026)
+
+- Telefonda üçüncü bağlantı modu **Otomatik** (yeni kurulumlarda varsayılan): adb tüneli yanıt
+  veriyorsa USB, vermiyorsa Wi-Fi. Wi-Fi'dayken 3 sn'de bir tünel yoklanıyor; bağlanırsa önce yeni
+  bağlantı kuruluyor, sonra Wi-Fi kapatılıyor (PC zaten yeni bağlantıya devrediyor).
+- Kablo çıkınca `android.hardware.usb.action.USB_STATE` (connected=false) ile USB bağlantısı hemen
+  kapatılıyor; yoksa ölü bağlantı ancak bir yazma hata verince fark ediliyordu.
+- Wi-Fi denemeleri art arda başarısızsa 1/2/4/8 sn geri çekilme (keşif taraması her saniye
+  tekrarlanmasın); USB her saniye denenmeye devam.
+- Arayüz: durum kartında etkin bağlantı ("USB" ya da bant), Otomatik açıklaması, moda göre ipuçları;
+  Wi-Fi kilidi yalnızca gerçekten Wi-Fi kullanılırken.
+- **Plandan sapma:** USB v1'de kaldı (plan: USB'de de v2). v1 USB'de sorunsuz; geçiş PC'nin
+  bağlantı devri ile çalışıyor, ek fayda için risk almaya değmedi.
+
+Kabul (telefonda, `adb kill-server` ile kablo çıkarma/takma benzetimi):
+- Wi-Fi -> USB: tünel geri gelince ~1 sn içinde USB'ye geçti; PC'de Wi-Fi oturumu biter bitmez USB
+  bağlandı (aynı saniye). ✓
+- USB -> Wi-Fi: bağlantı kopukluğu fark edildikten 165 ms sonra Wi-Fi'da. Benzetimde kopukluk 3.5 sn
+  geç fark edildi (kablo takılı kaldığı için adbd zaman aşımını bekliyor); gerçek çıkarmada
+  `USB_STATE` hemen tetiklenmeli, **gerçek kablo çıkarma testi yapılamadı** (uzaktan). Plandaki
+  "< 100 ms boşluk" ölçütü bu yüzden doğrulanmadı.

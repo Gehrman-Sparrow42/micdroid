@@ -28,10 +28,14 @@
     <string name="connection_wifi">Wi-Fi</string>
     <string name="pc_address">PC address</string>
     <string name="pc_address_hint">Leave empty to find the PC automatically.</string>
-    <string name="hint_stopped_wifi">Enter the PC address and press Start.</string>
+    <string name="hint_stopped_wifi">Press Start. The phone finds the PC on the network (pair once over USB first).</string>
     <string name="hint_no_pc_wifi">Same Wi-Fi as the PC? \"Allow Wi-Fi connections\" on in the PC app? Retrying every second.</string>
     <string name="err_not_paired">Not paired with this PC. Connect the phone to the PC once with a USB cable (USB debugging on) to pair, then use Wi-Fi.</string>
     <string name="err_no_pc_found">No PC app found on this network. Is \"Allow Wi-Fi connections\" on in the PC app, and is the phone on the same network?</string>
+    <string name="connection_auto">Auto</string>
+    <string name="connection_auto_hint">USB while the cable is plugged in, Wi-Fi otherwise. Switches by itself.</string>
+    <string name="hint_stopped_auto">Press Start. Uses the USB cable if plugged in, otherwise Wi-Fi.</string>
+    <string name="hint_no_pc_auto">Plug in the USB cable, or check that the PC app has \"Allow Wi-Fi connections\" on. Retrying.</string>
     <string name="band_24">2.4 GHz</string>
     <string name="band_5">5 GHz</string>
     <string name="band_6">6 GHz</string>
