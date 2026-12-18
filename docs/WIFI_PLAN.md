@@ -681,7 +681,7 @@ Yeniden değerlendirme ölçütü: 5 GHz'de kalıcı > %1 kayıp ya da mobil eri
   PIN yüzünden uzaktan düzeltilemezdi), PC uyku/uyanma, pil ölçümü (telefon kabloyla şarj oluyordu),
   gerçek kablo çıkarma.
 
-H1-H6 durumu: H1 ✓ (20 dk ekran kapalı, kesinti yok; 30 dk koşusu tarama kümeli olanlarda da
-gizleme < %0.5), H2 ✓ tarama yokken (p95 69 ms), tarama kümeleri 2 dk'da bir gelirse p95 ~140 ms,
+H1-H6 durumu: H1 kısmen (20 dk ekran kapalı kesintisiz, gizleme %0.01; tarama kümeli koşularda
+gizleme %0.08-0.18; kesintisiz 30 dk ekran kapalı koşu henüz yapılmadı), H2 ✓ tarama yokken (p95 69 ms), tarama kümeleri 2 dk'da bir gelirse p95 ~140 ms,
 H3 ✓ (USB ile otomatik eşleşme, IP'siz bulma), H4 ✓ (eşleşmesiz red, AES-GCM, tekrar penceresi),
 H5 ✓ (USB yolu değişmedi, v1), H6 ✓ (yukarıda).
