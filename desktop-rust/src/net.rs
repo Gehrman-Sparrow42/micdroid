@@ -43,6 +43,8 @@ struct NetMeter {
     clock: ClockSync,
     gaps: Histogram,
     delays: Histogram,
+    /// End-to-end latency estimate, sampled once a second.
+    latencies: Histogram,
     gap_live: Window,
     delay_live: Window,
     fill_live: Window,
@@ -57,6 +59,7 @@ impl NetMeter {
             clock: ClockSync::new(rate),
             gaps: Histogram::new(),
             delays: Histogram::new(),
+            latencies: Histogram::new(),
             gap_live: Window::new(LIVE_WINDOW_SECS),
             delay_live: Window::new(LIVE_WINDOW_SECS),
             fill_live: Window::new(LIVE_WINDOW_SECS),
@@ -100,7 +103,8 @@ impl NetMeter {
         Some(delay + fill + cb_period_ms * 1.5)
     }
 
-    fn log_summary(&self, elapsed: Duration, what: &str) {
+    /// `frames`: 10 ms frames played so far (received + concealed).
+    fn log_summary(&self, elapsed: Duration, what: &str, s: &crate::playout::Stats, frames: u64, underruns: u64) {
         if self.gaps.count() == 0 {
             return;
         }
@@ -117,12 +121,29 @@ impl NetMeter {
         } else {
             "one-way delay unknown (phone sends no clock)".into()
         };
+        let l = &self.latencies;
+        let latency = if l.count() > 0 {
+            format!(
+                "latency estimate median {:.0} / p95 {:.0} / max {:.0} ms",
+                l.percentile_ms(0.5),
+                l.percentile_ms(0.95),
+                l.max_ms()
+            )
+        } else {
+            "latency estimate unknown".into()
+        };
         log::info!(
-            "wifi {what} after {:.0} s: packet gap p99 {:.0} ms, max {:.0} ms, {} gaps > 40 ms; {delay}",
+            "wifi {what} after {:.0} s: packet gap p99 {:.0} ms, max {:.0} ms, {} gaps > 40 ms; {delay}; {latency}; \
+             concealed {} of {frames} frames ({:.2} %, {} while stalled), recovered {}, late {}, output underruns since app start {underruns}",
             elapsed.as_secs_f32(),
             g.percentile_ms(0.99),
             g.max_ms(),
             g.count_above(40.0),
+            s.concealed,
+            s.concealed as f64 * 100.0 / frames.max(1) as f64,
+            s.expanded,
+            s.recovered,
+            s.late,
         );
     }
 }
@@ -466,14 +487,14 @@ fn session_loop(
                     }
                     Msg::Bye => {
                         log::info!("phone said bye");
-                        meter.log_summary(start.elapsed(), "session");
+                        meter.log_summary(start.elapsed(), "session", &playout.stats, emitted, shared.underruns.load(Ordering::Relaxed));
                         return Ok(());
                     }
                     other => log::debug!("ignoring control message {other:?}"),
                 }
             }
             Ok(Event::ControlClosed(e)) => {
-                meter.log_summary(start.elapsed(), "session");
+                meter.log_summary(start.elapsed(), "session", &playout.stats, emitted, shared.underruns.load(Ordering::Relaxed));
                 bail!("control connection closed: {e}")
             }
             Err(RecvTimeoutError::Timeout) => {}
@@ -509,15 +530,18 @@ fn session_loop(
                 next_tick = now + TICK;
             }
             if now.duration_since(last_control) > CONTROL_TIMEOUT {
-                meter.log_summary(start.elapsed(), "session");
+                meter.log_summary(start.elapsed(), "session", &playout.stats, emitted, shared.underruns.load(Ordering::Relaxed));
                 bail!("no control messages for {CONTROL_TIMEOUT:?}");
             }
             if now >= next_summary {
                 next_summary += SUMMARY_EVERY;
-                meter.log_summary(start.elapsed(), "so far");
+                meter.log_summary(start.elapsed(), "so far", &playout.stats, emitted, shared.underruns.load(Ordering::Relaxed));
             }
             let gap_ms = meter.gap_live.max();
             let latency_ms = meter.latency_ms(shared.cb_period_us.get() / 1000.0).unwrap_or(0.0);
+            if latency_ms > 0.0 {
+                meter.latencies.add(latency_ms);
+            }
             shared.arrival_gap_ms.set(gap_ms);
             shared.net_latency_ms.set(latency_ms);
             let preset = Preset::from_u8(shared.preset.load(Ordering::Relaxed));
