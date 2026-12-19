@@ -27,6 +27,15 @@ interface PcLink {
     /** Short description for logs and the UI. */
     val description: String
 
+    /**
+     * The PC asked us to stand by (no app records from it): stop the
+     * microphone and audio, keep this link to hear when to resume.
+     */
+    val standby: Boolean
+
+    /** The PC asked us to resume: this link is then closed and a new one made. */
+    val resumed: Boolean
+
     /** Send [n] samples. Throws IOException if the link is gone. */
     fun send(pcm: ShortArray, n: Int, muted: Boolean)
 
@@ -40,6 +49,9 @@ private const val HANDSHAKE_TIMEOUT_MS = 2000
 /** The PC pings every second; this long without any message means it is gone. */
 private const val CONTROL_SILENCE_MS = 4000
 
+/** On standby the PC pings every 20 s. */
+private const val CONTROL_SILENCE_STANDBY_MS = 70_000
+
 /** Protocol v1: raw PCM over TCP through the `adb reverse` tunnel. */
 class UsbLink private constructor(private val socket: Socket) : PcLink {
     private val out: OutputStream = socket.getOutputStream()
@@ -48,6 +60,37 @@ class UsbLink private constructor(private val socket: Socket) : PcLink {
 
     override val alive get() = !failed
     override val description = "USB"
+    @Volatile override var standby = false
+        private set
+    @Volatile override var resumed = false
+        private set
+
+    init {
+        Thread(::readPc, "micdroid-usb-ctl").apply { isDaemon = true; start() }
+    }
+
+    /**
+     * After PMOK the PC may send 4-byte messages: PSBY (stand by) and PRSM
+     * (resume). The connection closing also ends up here.
+     */
+    private fun readPc() {
+        val input = DataInputStream(socket.getInputStream())
+        val msg = ByteArray(4)
+        try {
+            while (!failed) {
+                input.readFully(msg)
+                when (String(msg, Charsets.US_ASCII)) {
+                    "PSBY" -> standby = true
+                    "PRSM" -> {
+                        resumed = true
+                        close()
+                    }
+                }
+            }
+        } catch (_: IOException) {
+            failed = true
+        }
+    }
 
     override fun send(pcm: ShortArray, n: Int, muted: Boolean) {
         if (bytes.size < n * 2) bytes = ByteArray(n * 2)
@@ -110,6 +153,10 @@ class WifiLink private constructor(
 ) : PcLink {
     @Volatile private var failure: String? = null
     @Volatile private var redundancy = redundancy
+    @Volatile override var standby = false
+        private set
+    @Volatile override var resumed = false
+        private set
     private val ctlOut = ctl.getOutputStream()
     private val packet = ByteArray(Protocol2.maxPacketLen(frameSamples))
     private val wire = ByteArray(packet.size + Crypto.TAG_LEN)
@@ -159,6 +206,14 @@ class WifiLink private constructor(
                     }
                     // E.g. this phone was removed from the PC's paired list.
                     "reject" -> failure = "PC ended the session: ${m.optString("reason")}"
+                    "standby" -> {
+                        ctl.soTimeout = CONTROL_SILENCE_STANDBY_MS
+                        standby = true
+                    }
+                    "resume" -> {
+                        resumed = true
+                        failure = "PC asked to resume"
+                    }
                 }
             }
         } catch (e: Exception) {

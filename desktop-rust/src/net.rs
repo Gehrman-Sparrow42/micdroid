@@ -26,6 +26,11 @@ use crate::state::{ClientInfo, Shared};
 /// Control link is considered dead after this long without any message
 /// (the phone answers a ping every second).
 const CONTROL_TIMEOUT: Duration = Duration::from_secs(3);
+/// On standby the phone sleeps: ping rarely, and allow a long silence.
+const STANDBY_PING: Duration = Duration::from_secs(20);
+const STANDBY_CONTROL_TIMEOUT: Duration = Duration::from_secs(65);
+/// After `resume`, how long to wait for the phone to close the session.
+const RESUME_GRACE: Duration = Duration::from_secs(3);
 const TICK: Duration = Duration::from_secs(1);
 /// How long before the next output callback the concealment decision is made.
 const DECISION_LEAD_US: u64 = 2_000;
@@ -563,6 +568,74 @@ pub fn run_session(
     result
 }
 
+/// Nobody records from the cable: put the phone on standby (no microphone,
+/// no audio, this connection kept). Ends the session once an app records
+/// again, after telling the phone to resume (it reconnects at once), or when
+/// the phone leaves.
+fn standby(
+    stream: &mut TcpStream,
+    rx: &Receiver<Event>,
+    session_start: Instant,
+    device_id: &str,
+    shared: &Shared,
+) -> Result<()> {
+    proto::write_msg(stream, &Msg::Standby)?;
+    log::info!("no app has recorded from the cable for a while: phone on standby");
+    shared.phone_standby.store(true, Ordering::Relaxed);
+    let result = standby_loop(stream, rx, session_start, device_id, shared);
+    shared.phone_standby.store(false, Ordering::Relaxed);
+    result
+}
+
+fn standby_loop(
+    stream: &mut TcpStream,
+    rx: &Receiver<Event>,
+    session_start: Instant,
+    device_id: &str,
+    shared: &Shared,
+) -> Result<()> {
+    let mut last_control = Instant::now();
+    let mut next_ping = last_control + STANDBY_PING;
+    let mut resumed: Option<Instant> = None;
+    loop {
+        match rx.recv_timeout(Duration::from_millis(250)) {
+            Ok(Event::Control(Msg::Bye)) => {
+                log::info!("phone said bye");
+                return Ok(());
+            }
+            Ok(Event::Control(_)) => last_control = Instant::now(),
+            // After `resume` the phone closing the connection is expected.
+            Ok(Event::ControlClosed(_)) if resumed.is_some() => return Ok(()),
+            Ok(Event::ControlClosed(e)) => bail!("control connection closed on standby: {e}"),
+            Ok(Event::Packet { .. }) | Err(RecvTimeoutError::Timeout) => {}
+            Err(RecvTimeoutError::Disconnected) => bail!("event queue closed"),
+        }
+        let now = Instant::now();
+        if let Some(t) = resumed {
+            if now - t > RESUME_GRACE {
+                return Ok(());
+            }
+            continue;
+        }
+        if !shared.standby_wanted(session_start) {
+            log::info!("an app records from the cable again: resuming the phone");
+            proto::write_msg(stream, &Msg::Resume)?;
+            resumed = Some(now);
+            continue;
+        }
+        if now - last_control > STANDBY_CONTROL_TIMEOUT {
+            bail!("no reply from the phone on standby for {STANDBY_CONTROL_TIMEOUT:?}");
+        }
+        if !shared.pairings.contains(device_id) {
+            return Err(reject(stream, Some("not_paired"), "this phone was removed from the PC's paired phones"));
+        }
+        if now >= next_ping {
+            next_ping = now + STANDBY_PING;
+            proto::write_msg(stream, &Msg::Ping { t_pc: session_start.elapsed().as_micros() as u64 })?;
+        }
+    }
+}
+
 fn session_loop(
     stream: &mut TcpStream,
     rx: &Receiver<Event>,
@@ -702,6 +775,10 @@ fn session_loop(
                 // Removed in the PC window: revoke now, not at the next connect.
                 meter.log_summary(start.elapsed(), "session", &playout, emitted, drain.dropped, shared.underruns.load(Ordering::Relaxed));
                 return Err(reject(stream, Some("not_paired"), "this phone was removed from the PC's paired phones"));
+            }
+            if shared.standby_wanted(start) {
+                meter.log_summary(start.elapsed(), "session", &playout, emitted, drain.dropped, shared.underruns.load(Ordering::Relaxed));
+                return standby(stream, rx, start, device_id, shared);
             }
             if now >= next_summary {
                 next_summary += SUMMARY_EVERY;

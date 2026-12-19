@@ -8,6 +8,8 @@ mod drain;
 mod dsp;
 mod icon_draw;
 mod latency;
+#[cfg(windows)]
+mod listeners;
 mod measure;
 mod net;
 mod pairing;
@@ -81,6 +83,8 @@ fn main() {
     let (prod, cons) = rb.split();
     server::spawn(shared.clone(), Arc::new(Mutex::new(prod)));
     adb::spawn(shared.clone());
+    #[cfg(windows)]
+    listeners::spawn(shared.clone());
     let audio_tx = audio::spawn(shared.clone(), cons, settings.device.clone());
 
     let (open_tx, open_rx) = mpsc::channel::<()>();

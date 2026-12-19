@@ -705,3 +705,14 @@ ait olup olmadığı ayrılamadı. 30 dk koşusu kullanıcı isteğiyle kesildi.
   adb sunucusu öldürülünce tünel ~6 sn'de geri geldi.
 - Wi-Fi'ın USB'ye göre ek ~5 %'inin çoğu her 10 ms'lik paketteki `sendto` (çekirdek/sürücü); azaltmak
   için paketleri büyütmek gecikme ekler, yapılmadı. Durdurulunca wakelock, servis, iş parçacığı yok.
+
+## 15. Bekleme (standby)
+
+- **PC tetikleyicisi:** `listeners.rs` her saniye "CABLE Output" kayıt oturumlarını (WASAPI
+  `IAudioSessionManager2`) sayar. Ayarlanan süre (varsayılan 10 dk) boyunca hiç uygulama kayıt
+  yapmazsa telefona `standby` (v2) / `PSBY` (v1) gider; bir uygulama kayda başlayınca `resume` /
+  `PRSM`. Yeni oturum en az 30 sn akar. Çıkış VB-Cable değilse bekleme hiç tetiklenmez.
+- **Telefon tetikleyicisi:** 10 dk hiç PC'ye ulaşamazsa mikrofonu kapatır, dakikada bir dener;
+  ekran açılınca ya da kablo takılınca hemen dener.
+- **Beklemede:** mikrofon kapalı (gizlilik noktası söner), wake lock ve Wi-Fi kilidi bırakılır;
+  ön plan servisi ve bildirim kalır. Kontrol bağlantısı açık kalır (Wi-Fi'da 20 sn'de bir ping).

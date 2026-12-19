@@ -14,8 +14,8 @@ use crate::dsp::{db_to_lin, LIMITER_LOOKAHEAD_MS};
 use crate::icon_draw::{render_icon, ICON_BLUE};
 use crate::latency::{self, Preset, Transport};
 use crate::net;
-use crate::settings::{Settings, FPS_CHOICES};
-use crate::state::{AdbStatus, OutputStatus};
+use crate::settings::{Settings, FPS_CHOICES, STANDBY_CHOICES};
+use crate::state::{AdbStatus, Listeners, OutputStatus};
 
 // Status colours, dimmed for the black theme.
 const GREEN: Color32 = Color32::from_rgb(46, 148, 70);
@@ -257,6 +257,8 @@ impl eframe::App for App {
         let output = sh.output.lock().unwrap().clone();
         let server_err = sh.server_error.lock().unwrap().clone();
         let listen = sh.listen_addr.lock().unwrap().clone();
+        let listeners = sh.listeners.lock().unwrap().clone();
+        let standby = sh.phone_standby.load(Ordering::Relaxed);
         if self.lan_ip_checked.elapsed() > Duration::from_secs(5) {
             self.lan_ip = net::primary_ipv4();
             self.lan_ip_checked = Instant::now();
@@ -271,8 +273,8 @@ impl eframe::App for App {
                 ui.heading("MicDroid");
                 ui.add_space(6.0);
                 let wifi_mhz = sh.phone_wifi_mhz.load(Ordering::Relaxed);
-                let phone = PhoneStatus { client: &client, kbps: self.kbps, wifi_mhz };
-                status_grid(ui, &adb, &phone, &output, &server_err, &listen);
+                let phone = PhoneStatus { client: &client, kbps: self.kbps, wifi_mhz, standby };
+                status_grid(ui, &adb, &phone, &output, &server_err, &listen, &listeners);
                 if client.as_ref().is_some_and(|c| c.transport == Transport::Wifi) && (1..3000).contains(&wifi_mhz) {
                     ui.colored_label(
                         AMBER,
@@ -391,6 +393,7 @@ impl eframe::App for App {
                 });
 
                 ui.separator();
+                self.standby_section(ui, &mut s);
                 self.window_section(ui, &mut s);
                 self.app_section(ui, &before);
             });
@@ -487,6 +490,26 @@ impl App {
         });
     }
 
+    fn standby_section(&mut self, ui: &mut egui::Ui, s: &mut Settings) {
+        let label = |m: u32| if m == 0 { "Never".to_string() } else { format!("after {m} min") };
+        ui.horizontal(|ui| {
+            ui.label("Phone standby");
+            egui::ComboBox::from_id_salt("standby")
+                .selected_text(label(s.standby_after_min))
+                .show_ui(ui, |ui| {
+                    for m in STANDBY_CHOICES {
+                        ui.selectable_value(&mut s.standby_after_min, m, label(m));
+                    }
+                })
+                .response
+                .on_hover_text(
+                    "When no app records from the cable for this long, the phone turns its \
+                     microphone off and sleeps. It resumes within about a second when an app \
+                     starts recording.",
+                );
+        });
+    }
+
     fn app_section(&mut self, ui: &mut egui::Ui, s: &Settings) {
         ui.horizontal(|ui| {
             let mut autostart = s.autostart;
@@ -524,8 +547,9 @@ fn status_grid(
     output: &OutputStatus,
     server_err: &Option<String>,
     listen: &str,
+    listeners: &Listeners,
 ) {
-    let PhoneStatus { client, kbps, wifi_mhz } = *phone;
+    let PhoneStatus { client, kbps, wifi_mhz, standby } = *phone;
     egui::Grid::new("status").num_columns(3).spacing([8.0, 6.0]).show(ui, |ui| {
         let (ok, text) = match adb {
             AdbStatus::Starting => (None, "starting...".to_string()),
@@ -544,6 +568,9 @@ fn status_grid(
 
         let (ok, text) = if let Some(e) = server_err {
             (Some(false), e.clone())
+        } else if let (true, Some(c)) = (standby, client) {
+            let via = if c.transport == Transport::Wifi { "Wi-Fi" } else { "USB" };
+            (None, format!("on standby ({via}): resumes when an app records from the cable"))
         } else if let Some(c) = client {
             let ch = if c.channels == 1 { "mono" } else { "stereo" };
             let via = match c.transport {
@@ -573,6 +600,14 @@ fn status_grid(
         status_dot(ui, ok);
         ui.label("Output");
         ui.label(text);
+        if let Listeners::Known { apps, .. } = listeners {
+            ui.end_row();
+            let text = if apps.is_empty() { "no app".to_string() } else { apps.join(", ") };
+            status_dot(ui, Some(!apps.is_empty()));
+            ui.label("Recording")
+                .on_hover_text("Apps recording from the cable's output (e.g. Discord, OBS). With none for a while, the phone goes on standby.");
+            ui.label(text);
+        }
         ui.end_row();
     });
 }
@@ -628,6 +663,8 @@ struct PhoneStatus<'a> {
     kbps: f32,
     /// Frequency (MHz) of the phone's Wi-Fi link, 0 if unknown.
     wifi_mhz: u32,
+    /// The phone was put on standby.
+    standby: bool,
 }
 
 /// "2.4 GHz" / "5 GHz" / "6 GHz" for a Wi-Fi channel frequency.

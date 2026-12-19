@@ -136,6 +136,11 @@ pub enum Msg {
     Config {
         config: StreamConfig,
     },
+    /// No app on the PC is recording: stop the microphone and audio, keep
+    /// this connection, answer the (now rare) pings.
+    Standby,
+    /// An app is recording again: reconnect and stream (a fresh session).
+    Resume,
 }
 
 pub fn write_msg<W: Write>(w: &mut W, msg: &Msg) -> Result<()> {
@@ -324,6 +329,13 @@ mod tests {
         write_msg(&mut buf, &m).unwrap();
         assert!(String::from_utf8_lossy(&buf[4..]).contains("\"t\":\"hello\""));
         assert_eq!(read_msg(&mut &buf[..]).unwrap(), m);
+
+        // The phone matches these exact strings.
+        for (m, json) in [(Msg::Standby, "{\"t\":\"standby\"}"), (Msg::Resume, "{\"t\":\"resume\"}")] {
+            let mut buf = Vec::new();
+            write_msg(&mut buf, &m).unwrap();
+            assert_eq!(&buf[4..], json.as_bytes());
+        }
     }
 
     #[test]

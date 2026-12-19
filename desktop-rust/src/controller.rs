@@ -128,6 +128,9 @@ impl Controller {
             return (Status::Error, format!("Audio output: {e}"));
         }
         let muted = sh.muted.load(Ordering::Relaxed);
+        if sh.phone_standby.load(Ordering::Relaxed) {
+            return (Status::Idle, "Phone on standby - no app is using the mic".into());
+        }
         if let Some(c) = sh.client.lock().unwrap().clone() {
             let via = match c.transport {
                 crate::latency::Transport::Wifi => "Wi-Fi",

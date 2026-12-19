@@ -4,6 +4,7 @@
 
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, Ordering};
 use std::sync::Mutex;
+use std::time::{Duration, Instant};
 
 use crate::latency::Transport;
 
@@ -94,6 +95,9 @@ pub struct Shared {
     pub limiter_boost: AtomicF32, // linear
     pub limiter_ceiling_db: AtomicF32,
     pub limiter_release_ms: AtomicF32,
+    /// Minutes with no app recording from the cable before the phone is put
+    /// on standby (0 = never).
+    pub standby_after_min: AtomicU32,
 
     // --- telemetry (workers -> UI)
     /// Peak after the gain stage, before gate/limiter (linear, reset by UI).
@@ -156,6 +160,27 @@ pub struct Shared {
     pub udp_error: Mutex<Option<String>>,
     /// Address the TCP listener is bound to, for the UI.
     pub listen_addr: Mutex<String>,
+    /// Apps recording from the capture side of the output device.
+    pub listeners: Mutex<Listeners>,
+    /// The connected phone is on standby (asked by `standby_wanted`).
+    pub phone_standby: AtomicBool,
+}
+
+/// Least streaming time of a session before standby.
+pub const STANDBY_GRACE: Duration = Duration::from_secs(30);
+
+/// Who records from the capture side of the output device ("CABLE Output").
+#[derive(Clone, Debug, Default)]
+pub enum Listeners {
+    /// The output is not a virtual cable (or not running): never stand by.
+    #[default]
+    Unknown,
+    Known {
+        /// Process names, e.g. "Discord.exe".
+        apps: Vec<String>,
+        /// When `apps` became empty.
+        idle_since: Option<Instant>,
+    },
 }
 
 impl Shared {
@@ -211,6 +236,56 @@ impl Shared {
             server_error: Mutex::new(None),
             udp_error: Mutex::new(None),
             listen_addr: Mutex::new(String::new()),
+            standby_after_min: AtomicU32::new(0),
+            listeners: Mutex::new(Listeners::Unknown),
+            phone_standby: AtomicBool::new(false),
         }
+    }
+
+    /// Should the phone of a session that started at `session_start` stand
+    /// by? Yes once no app has recorded from the cable for the configured
+    /// time. A new session streams for at least `STANDBY_GRACE` first, so
+    /// the phone's meter and a quick reconnect still work.
+    pub fn standby_wanted(&self, session_start: Instant) -> bool {
+        let min = self.standby_after_min.load(Ordering::Relaxed);
+        if min == 0 || session_start.elapsed() < STANDBY_GRACE {
+            return false;
+        }
+        match &*self.listeners.lock().unwrap() {
+            Listeners::Known { apps, idle_since: Some(t) } if apps.is_empty() => {
+                t.elapsed() >= Duration::from_secs(u64::from(min) * 60)
+            }
+            _ => false,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn shared(min: u32, apps: &[&str], idle_for: Option<Duration>) -> Shared {
+        let s = Shared::new(crate::pairing::Pairings::in_memory());
+        s.standby_after_min.store(min, Ordering::Relaxed);
+        *s.listeners.lock().unwrap() = Listeners::Known {
+            apps: apps.iter().map(|a| a.to_string()).collect(),
+            idle_since: idle_for.map(|d| Instant::now() - d),
+        };
+        s
+    }
+
+    #[test]
+    fn stands_by_only_after_the_delay_with_no_app_recording() {
+        let old = Instant::now() - Duration::from_secs(3600);
+        assert!(shared(10, &[], Some(Duration::from_secs(601))).standby_wanted(old));
+        assert!(!shared(10, &[], Some(Duration::from_secs(599))).standby_wanted(old));
+        assert!(!shared(10, &["Discord.exe"], None).standby_wanted(old));
+        assert!(!shared(0, &[], Some(Duration::from_secs(9999))).standby_wanted(old));
+        // A new session streams for a while first.
+        assert!(!shared(10, &[], Some(Duration::from_secs(9999))).standby_wanted(Instant::now()));
+        // Not a virtual cable: unknown, never stand by.
+        let s = shared(10, &[], None);
+        *s.listeners.lock().unwrap() = Listeners::Unknown;
+        assert!(!s.standby_wanted(old));
     }
 }

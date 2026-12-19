@@ -56,6 +56,12 @@ flowchart LR
   buffer grows with the jitter it measures. *Stable* also sends every frame twice.
 - **Pair once, then no cable.** The phone pairs through the USB cable on its own
   and finds the PC on the network by broadcast. You don't need to type an IP address.
+- **Standby when nobody listens.** With no app recording from "CABLE Output"
+  for 10 minutes (Discord, OBS and the like closed), the phone turns its
+  microphone off and drops its wake locks. It comes back within about a second
+  once an app starts recording. If the PC is unreachable for 10 minutes, the
+  phone also goes on standby and checks once a minute, or right away when the
+  screen turns on or the cable goes in.
 - **Tray app.** Starts with Windows. The icon colour shows the state: grey for
   no phone, amber for waiting, green for streaming, red for muted or error.
 - **Optional processing**, off by default: a noise gate, and a hard limiter with
@@ -173,6 +179,7 @@ Open the window from the tray icon. Settings save automatically.
 | Allow Wi-Fi connections | Off | Listens on the local network (TCP 5000, UDP 5001) |
 | Noise gate | Off | Threshold in dBFS |
 | Hard limiter | Off | Boost, ceiling, and release |
+| Phone standby | after 10 min | 5 / 10 / 30 min or Never; only with VB-Cable, where the PC can see who records |
 | FPS limit | 30 | Window redraw cap; nothing is drawn while hidden |
 | Start with Windows | On | Starts hidden in the tray |
 

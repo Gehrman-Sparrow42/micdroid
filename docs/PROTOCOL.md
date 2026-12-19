@@ -45,10 +45,23 @@ rely on chunk boundaries.
 When the phone is muted it keeps sending zeros, so the PC-side clock-drift
 controller keeps a steady input rate.
 
-## 4. Liveness
+## 4. Standby (PC -> phone), 4 bytes each
 
-The PC closes the connection if no bytes arrive for 3 s. The phone reconnects
-1 s after any I/O error. A new connection replaces an existing one.
+After `PMOK` the PC may send:
+
+* `PSBY` — stand by: no app on the PC records from the cable. The phone stops
+  the microphone and sends nothing, but keeps the connection.
+* `PRSM` — resume: an app records again. The phone closes this connection and
+  connects again at once, which starts a fresh stream.
+
+A phone that never reads after `PMOK` just keeps streaming; the PC ignores it.
+
+## 5. Liveness
+
+While streaming, the PC closes the connection if no bytes arrive for 3 s. On
+standby it only ends when the connection closes (cable out, tunnel gone). The
+phone reconnects 1 s after any I/O error. A new connection replaces an
+existing one.
 
 
 # v2 (Wi-Fi)
@@ -108,6 +121,8 @@ During the session:
 | `config` | PC -> phone | when the latency preset changes | `config` (same shape as in `welcome`) |
 | `bye` | either | on clean shutdown | |
 | `reject` | PC -> phone | the phone was removed from the PC's paired list | `reason`, `code`: `not_paired`; the PC then closes the session |
+| `standby` | PC -> phone | no app has recorded from the cable for the set time | none. The phone stops the microphone and audio; the PC now pings every 20 s and ends the session after 65 s of silence |
+| `resume` | PC -> phone | an app records from the cable again | none. The phone closes the session and connects again at once; the PC closes it after 3 s if the phone doesn't |
 
 Latency measurement fields in `pong` (all optional; a phone without them
 gets no latency estimate):

@@ -25,6 +25,12 @@ use crate::state::{ClientInfo, Shared};
 pub const PORT: u16 = 5000;
 const HELLO_LEN: usize = 16;
 const READ_TIMEOUT: Duration = Duration::from_secs(3);
+/// v1 messages to the phone (4 bytes each, after `PMOK`): stand by (stop the
+/// microphone, keep the connection) and resume (reconnect and stream).
+const STANDBY: &[u8; 4] = b"PSBY";
+const RESUME: &[u8; 4] = b"PRSM";
+/// How often a v1 session checks whether to stand by or resume.
+const CHECK_EVERY: Duration = Duration::from_millis(500);
 
 pub type SharedProducer = Arc<Mutex<HeapProd<f32>>>;
 type ActiveConn = Mutex<Option<(u64, TcpStream)>>;
@@ -221,6 +227,7 @@ fn handle_v1(
     });
 
     let result = receive_loop(&mut stream, hello, shared, &mut prod);
+    shared.phone_standby.store(false, Ordering::Relaxed);
 
     *shared.client.lock().unwrap() = None;
     shared.input_rate.store(0, Ordering::Relaxed);
@@ -248,17 +255,43 @@ fn receive_loop(
     let mut prev_window_gap = Duration::ZERO;
     let mut win_bytes = 0usize;
     shared.arrival_gap_ms.set(0.0);
+    // Wake up regularly to check for standby; READ_TIMEOUT still applies to
+    // the audio while streaming.
+    stream.set_read_timeout(Some(CHECK_EVERY))?;
+    let session_start = Instant::now();
+    let mut last_data = session_start;
+    let mut standby = false;
 
     loop {
+        let wanted = shared.standby_wanted(session_start);
+        if wanted && !standby {
+            log::info!("no app has recorded from the cable for a while: phone on standby");
+            stream.write_all(STANDBY).context("sending standby")?;
+            standby = true;
+            shared.phone_standby.store(true, Ordering::Relaxed);
+        } else if standby && !wanted {
+            // The phone closes this connection and connects again.
+            log::info!("an app records from the cable again: resuming the phone");
+            stream.write_all(RESUME).context("sending resume")?;
+            standby = false;
+            shared.phone_standby.store(false, Ordering::Relaxed);
+            last_data = Instant::now();
+        }
         let n = match stream.read(&mut buf[pending..]) {
             Ok(0) => bail!("peer closed"),
             Ok(n) => n,
             Err(e) if e.kind() == ErrorKind::Interrupted => continue,
             Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {
-                bail!("no data for {READ_TIMEOUT:?}")
+                // On standby the phone sends nothing; the tunnel closing
+                // (cable out, app gone) still ends the session.
+                if !standby && last_data.elapsed() > READ_TIMEOUT {
+                    bail!("no data for {READ_TIMEOUT:?}");
+                }
+                continue;
             }
             Err(e) => return Err(e.into()),
         };
+        last_data = Instant::now();
         shared
             .bytes_received
             .fetch_add(n as u64, Ordering::Relaxed);

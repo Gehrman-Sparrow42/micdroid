@@ -210,6 +210,7 @@ private fun MicDroidScreen() {
     val report by MicDroidState.netReport.collectAsStateWithLifecycle()
     val wifiMhz by MicDroidState.wifiMhz.collectAsStateWithLifecycle()
     val transport by MicDroidState.transport.collectAsStateWithLifecycle()
+    val standbyReason by MicDroidState.standbyReason.collectAsStateWithLifecycle()
     val running = link != Link.STOPPED
     var localNetworkDenied by remember { mutableStateOf(false) }
 
@@ -262,7 +263,7 @@ private fun MicDroidScreen() {
         ) {
             Text(stringResource(R.string.app_name), fontSize = 28.sp, fontWeight = FontWeight.SemiBold)
 
-            StatusCard(link, error, connection, transport, report, wifiMhz)
+            StatusCard(link, error, connection, transport, report, wifiMhz, standbyReason)
 
             Button(
                 onClick = ::onStartStop,
@@ -397,11 +398,13 @@ private fun StatusCard(
     transport: Connection?,
     report: NetReport?,
     wifiMhz: Int,
+    standbyReason: StandbyReason?,
 ) {
     val color = when (link) {
         Link.STREAMING -> GREEN
         Link.CONNECTING, Link.NO_PC -> AMBER
         Link.MIC_ERROR -> RED
+        Link.STANDBY -> MaterialTheme.colorScheme.secondary
         Link.STOPPED -> MaterialTheme.colorScheme.outline
     }
     val secondary = MaterialTheme.colorScheme.onSurfaceVariant
@@ -436,6 +439,9 @@ private fun StatusCard(
                 )
                 Link.MIC_ERROR -> error ?: ""
                 Link.STREAMING -> stringResource(R.string.hint_streaming)
+                Link.STANDBY -> stringResource(
+                    if (standbyReason == StandbyReason.NO_PC) R.string.hint_standby_no_pc else R.string.hint_standby_idle,
+                )
                 Link.STOPPED -> stringResource(
                     when (connection) {
                         Connection.AUTO -> R.string.hint_stopped_auto

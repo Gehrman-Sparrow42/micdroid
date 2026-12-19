@@ -10,6 +10,8 @@ import android.os.SystemClock
 import android.util.Log
 import androidx.core.content.ContextCompat
 import java.io.IOException
+import java.util.concurrent.Semaphore
+import java.util.concurrent.TimeUnit
 
 /**
  * Reads the microphone in 10 ms chunks on a high-priority thread and sends
@@ -19,22 +21,34 @@ import java.io.IOException
  * Connecting happens on a separate thread so an unreachable PC never stalls
  * the capture loop; the mic keeps running while disconnected so the level
  * meter stays live. Any failure reconnects after a second.
+ *
+ * Standby turns the microphone off (and lets the service drop its wake
+ * locks) when the PC says no app records from it, or when no PC has been
+ * reachable for [NO_PC_STANDBY_MS]; see [StandbyReason].
  */
 class AudioStreamer(private val context: Context) {
     @Volatile private var running = false
     @Volatile private var link: PcLink? = null
     /** Set by the connector when a new link is up; the audio thread then drops queued audio. */
     @Volatile private var freshLink = false
+    /** Set (by the connector) while the microphone should be off. */
+    @Volatile private var standby: StandbyReason? = null
+    /** Released to cut a slow standby retry short. */
+    private val nudge = Semaphore(0)
     private var thread: Thread? = null
     private var connector: Thread? = null
 
     /**
      * Cable unplugged: drop the USB link right away so [Connection.AUTO] moves
-     * to Wi-Fi now, instead of when a write finally fails.
+     * to Wi-Fi now, instead of when a write finally fails. Plugged in: retry
+     * now if waiting slowly for the PC.
      */
     private val usbState = object : BroadcastReceiver() {
         override fun onReceive(c: Context, intent: Intent) {
-            if (intent.getBooleanExtra("connected", true)) return
+            if (intent.getBooleanExtra("connected", true)) {
+                nudge.release()
+                return
+            }
             val l = link
             if (l is UsbLink && l.alive) {
                 Log.i(TAG, "USB cable unplugged")
@@ -43,10 +57,18 @@ class AudioStreamer(private val context: Context) {
         }
     }
 
+    /** Screen on: the user may be about to talk; retry now if waiting slowly for the PC. */
+    private val screenOn = object : BroadcastReceiver() {
+        override fun onReceive(c: Context, intent: Intent) {
+            nudge.release()
+        }
+    }
+
     fun start() {
         if (running) return
         running = true
         ContextCompat.registerReceiver(context, usbState, IntentFilter(ACTION_USB_STATE), ContextCompat.RECEIVER_NOT_EXPORTED)
+        ContextCompat.registerReceiver(context, screenOn, IntentFilter(Intent.ACTION_SCREEN_ON), ContextCompat.RECEIVER_NOT_EXPORTED)
         thread = Thread(::run, "micdroid-audio").apply { start() }
         connector = Thread(::connectLoop, "micdroid-connect").apply { start() }
     }
@@ -54,6 +76,7 @@ class AudioStreamer(private val context: Context) {
     fun stop() {
         running = false
         runCatching { context.unregisterReceiver(usbState) }
+        runCatching { context.unregisterReceiver(screenOn) }
         connector?.interrupt()
         link?.close() // unblocks a pending write
         thread?.join(2000)
@@ -62,7 +85,23 @@ class AudioStreamer(private val context: Context) {
         connector = null
         link = null
         MicDroidState.netReport.value = null
+        MicDroidState.standbyReason.value = null
         MicDroidState.link.value = Link.STOPPED
+    }
+
+    /** Microphone off for [r], or back on (null). Connector thread only. */
+    private fun setStandby(r: StandbyReason?) {
+        if (standby == r) return
+        standby = r
+        MicDroidState.standbyReason.value = r
+        if (r != null) {
+            Log.i(TAG, "standby: $r")
+            MicDroidState.netReport.value = null
+            MicDroidState.link.value = Link.STANDBY
+        } else {
+            Log.i(TAG, "standby over")
+            if (MicDroidState.link.value == Link.STANDBY) MicDroidState.link.value = Link.CONNECTING
+        }
     }
 
     /**
@@ -70,6 +109,10 @@ class AudioStreamer(private val context: Context) {
      * [Connection.AUTO] the cable wins: USB when the adb tunnel answers,
      * otherwise Wi-Fi, and a Wi-Fi link moves to USB as soon as the cable is
      * plugged in (the PC hands the stream over to the newer connection).
+     *
+     * The PC may put the link on standby; a link lost on standby keeps the
+     * microphone off while reconnecting. With no PC for [NO_PC_STANDBY_MS]
+     * the microphone goes off too and retries slow down to [NO_PC_RETRY_MS].
      */
     private fun connectLoop() {
         var params: Pair<Connection, String>? = null
@@ -77,11 +120,19 @@ class AudioStreamer(private val context: Context) {
         var lastUsbProbe = 0L
         var wifiFailures = 0
         var nextWifiTry = 0L
+        var lastAlive = SystemClock.elapsedRealtime()
         while (running) {
             val want = MicDroidState.connection.value to MicDroidState.pcHost.value.trim()
             val current = link
             if (current != null && current.alive && want == params) {
                 val now = SystemClock.elapsedRealtime()
+                lastAlive = now
+                if (current.standby) {
+                    // Nothing to stream; the cable is used once the PC asks to resume.
+                    setStandby(StandbyReason.NO_LISTENER)
+                    if (!sleep(STANDBY_POLL_MS)) break
+                    continue
+                }
                 if (want.first == Connection.AUTO && current is WifiLink && now - lastUsbProbe >= USB_PROBE_MS) {
                     lastUsbProbe = now
                     val usb = runCatching { UsbLink.connect(SAMPLE_RATE) }.getOrNull()
@@ -99,9 +150,17 @@ class AudioStreamer(private val context: Context) {
                 current.close()
                 link = null
                 MicDroidState.transport.value = null
-                if (!current.alive && want == params) Log.i(TAG, "PC connection lost")
+                when {
+                    current.resumed -> {
+                        Log.i(TAG, "PC asked to resume")
+                        setStandby(null)
+                    }
+                    !current.alive && want == params -> Log.i(TAG, "PC connection lost")
+                }
             }
-            if (MicDroidState.link.value != Link.MIC_ERROR) MicDroidState.link.value = Link.CONNECTING
+            if (want != params && standby != null) setStandby(null)
+            if (SystemClock.elapsedRealtime() - lastAlive >= NO_PC_STANDBY_MS) setStandby(StandbyReason.NO_PC)
+            if (standby == null && MicDroidState.link.value != Link.MIC_ERROR) MicDroidState.link.value = Link.CONNECTING
             if (want != params) {
                 wifiFailures = 0
                 nextWifiTry = 0L
@@ -147,7 +206,18 @@ class AudioStreamer(private val context: Context) {
                 nextWifiTry = 0L
                 Log.i(TAG, "connected to PC: ${l.description}")
             } catch (e: IOException) {
-                if (MicDroidState.link.value != Link.MIC_ERROR) {
+                if (standby == StandbyReason.NO_PC) {
+                    // Cut short by the screen turning on or the cable going in.
+                    nudge.drainPermits()
+                    val woken = try {
+                        nudge.tryAcquire(NO_PC_RETRY_MS, TimeUnit.MILLISECONDS)
+                    } catch (_: InterruptedException) {
+                        break
+                    }
+                    if (woken) Log.i(TAG, "retrying now")
+                    continue
+                }
+                if (standby == null && MicDroidState.link.value != Link.MIC_ERROR) {
                     MicDroidState.link.value = Link.NO_PC
                     // Wi-Fi errors are worth showing (wrong address, firewall);
                     // USB "connection refused" just means no tunnel yet.
@@ -162,6 +232,7 @@ class AudioStreamer(private val context: Context) {
 
     /** Make [l] the link the audio thread sends to. */
     private fun use(l: PcLink) {
+        setStandby(null)
         freshLink = true
         link = l
         MicDroidState.transport.value = if (l is WifiLink) Connection.WIFI else Connection.USB
@@ -238,6 +309,16 @@ class AudioStreamer(private val context: Context) {
 
         try {
             while (running) {
+                if (standby != null) {
+                    if (capture != null) {
+                        capture.close()
+                        capture = null
+                        Log.i(TAG, "microphone off (standby)")
+                        MicDroidState.level.value = 0f
+                    }
+                    SystemClock.sleep(STANDBY_POLL_MS)
+                    continue
+                }
                 val wantSource = MicDroidState.source.value
                 if (capture == null || captureSource != wantSource) {
                     capture?.close()
@@ -329,6 +410,11 @@ class AudioStreamer(private val context: Context) {
         private const val RETRY_MS = 1000L
         /** How often [Connection.AUTO] checks for the cable while on Wi-Fi. */
         private const val USB_PROBE_MS = 3000L
+        /** How often standby is checked; also bounds how long resuming takes. */
+        private const val STANDBY_POLL_MS = 200L
+        /** No PC reachable for this long: microphone off, slow retries. */
+        private const val NO_PC_STANDBY_MS = 10 * 60_000L
+        private const val NO_PC_RETRY_MS = 60_000L
         /** Sticky system broadcast with the cable state (extra `connected`); not in the public SDK constants. */
         private const val ACTION_USB_STATE = "android.hardware.usb.action.USB_STATE"
     }

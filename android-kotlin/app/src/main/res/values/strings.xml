@@ -12,6 +12,9 @@
     <string name="link_no_pc">Waiting for PC</string>
     <string name="link_streaming">Streaming to PC</string>
     <string name="link_mic_error">Microphone error</string>
+    <string name="link_standby">Standby</string>
+    <string name="hint_standby_idle">No app on the PC is using the mic, so the microphone is off. It turns back on by itself when Discord, OBS or another app starts recording.</string>
+    <string name="hint_standby_no_pc">The PC has not been reachable for 10 minutes, so the microphone is off. Checking every minute; turning the screen on or plugging in the cable checks right away.</string>
     <string name="hint_stopped">Connect the USB cable and press Start.</string>
     <string name="hint_no_pc">Open the MicDroid app on the PC and plug in the cable (USB debugging on). Retrying every second.</string>
     <string name="hint_streaming">You can lock the screen; streaming continues.</string>

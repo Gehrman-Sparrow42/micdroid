@@ -17,6 +17,15 @@ enum class Link {
     STREAMING,
     /** Microphone could not be opened. */
     MIC_ERROR,
+    /** Microphone off and no wake lock until needed again ([MicDroidState.standbyReason]). */
+    STANDBY,
+}
+
+enum class StandbyReason {
+    /** The PC says no app records from it (Discord, OBS, ... closed). */
+    NO_LISTENER,
+    /** The PC has not been reachable for a long time. */
+    NO_PC,
 }
 
 /** How the phone reaches the PC. */
@@ -72,6 +81,9 @@ object MicDroidState {
 
     /** The link in use (USB or WIFI), null while not connected. */
     val transport = MutableStateFlow<Connection?>(null)
+
+    /** Why the link is [Link.STANDBY], null otherwise. */
+    val standbyReason = MutableStateFlow<StandbyReason?>(null)
 
     /** Frequency (MHz) of the Wi-Fi link while streaming over Wi-Fi, 0 if unknown. */
     val wifiMhz = MutableStateFlow(0)

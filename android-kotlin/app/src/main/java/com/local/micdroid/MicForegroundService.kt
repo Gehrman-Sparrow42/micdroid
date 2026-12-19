@@ -19,6 +19,7 @@ import kotlinx.coroutines.MainScope
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
 
 /**
@@ -58,18 +59,20 @@ class MicForegroundService : Service() {
         ServiceCompat.startForeground(
             this, NOTIFICATION_ID, buildNotification(MicDroidState.link.value, MicDroidState.muted.value), fgsType,
         )
-        // Held for the whole session; the timeout is only a safety net in case
-        // the service is somehow leaked.
-        wakeLock = (getSystemService(Context.POWER_SERVICE) as PowerManager)
-            .newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "MicDroid::stream")
-            .apply { setReferenceCounted(false); acquire(WAKELOCK_TIMEOUT_MS) }
+        setWakeLock(true)
         streamer = AudioStreamer(applicationContext).also { it.start() }
+        scope.launch {
+            // Held while streaming; released on standby so the phone can sleep.
+            MicDroidState.link.map { it != Link.STANDBY }.distinctUntilChanged().collect { setWakeLock(it && streamer != null) }
+        }
         scope.launch {
             // Keep the Wi-Fi radio out of power save while streaming over
             // Wi-Fi; otherwise packets leave in bursts with the screen off.
-            combine(MicDroidState.connection, MicDroidState.transport) { c, t -> c == Connection.WIFI || t == Connection.WIFI }
+            combine(MicDroidState.connection, MicDroidState.transport, MicDroidState.link) { c, t, l ->
+                (c == Connection.WIFI || t == Connection.WIFI) && l != Link.STANDBY
+            }
                 .distinctUntilChanged()
-                .collect { setWifiLock(it) }
+                .collect { setWifiLock(it && streamer != null) }
         }
         MicDroidState.setWantStreaming(this, true)
 
@@ -85,6 +88,18 @@ class MicForegroundService : Service() {
         // Mic foreground services cannot be restarted from the background on
         // Android 14+, so do not ask the system to recreate us.
         return START_NOT_STICKY
+    }
+
+    /** The timeout is only a safety net in case the service is somehow leaked. */
+    private fun setWakeLock(on: Boolean) {
+        if (on && wakeLock?.isHeld != true) {
+            wakeLock = (getSystemService(Context.POWER_SERVICE) as PowerManager)
+                .newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "MicDroid::stream")
+                .apply { setReferenceCounted(false); acquire(WAKELOCK_TIMEOUT_MS) }
+        } else if (!on) {
+            wakeLock?.let { if (it.isHeld) it.release() }
+            wakeLock = null
+        }
     }
 
     private fun setWifiLock(on: Boolean) {
@@ -183,6 +198,7 @@ class MicForegroundService : Service() {
             Link.NO_PC -> R.string.link_no_pc
             Link.STREAMING -> R.string.link_streaming
             Link.MIC_ERROR -> R.string.link_mic_error
+            Link.STANDBY -> R.string.link_standby
         }
     }
 }
