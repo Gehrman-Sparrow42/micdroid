@@ -70,8 +70,9 @@ phone's screen off:
 | Wi-Fi packet loss | 0 % |
 | Reconnect after the PC app restarts | 1.3 s |
 | Wi-Fi up after USB loss is detected | 0.17 s |
-| CPU, phone | 6.7 % of one core on USB, 9.0 % on Wi-Fi |
-| CPU, PC | 0.6 % of one core |
+| CPU, phone (release build) | 2.8 % of one core on USB, 7.9 % on Wi-Fi, 0 when stopped |
+| CPU, PC | 0.4–0.5 % of one core while streaming, ~0.1 % idle; 4 MB private memory |
+| Memory, phone | ~40 MB PSS; no wakelock or background work when stopped |
 
 Wi-Fi latency depends on the network. With Android's background Wi-Fi scanning
 on, some runs had stall clusters every ~2 minutes, which pushed p95 to ~140 ms.
@@ -113,9 +114,13 @@ There are no prebuilt binaries yet; both apps are built from source (see
 3. Build and install the app, then confirm the install on the phone if it asks:
    ```sh
    cd android-kotlin
-   gradlew assembleDebug
-   adb install -r app/build/outputs/apk/debug/MicDroid-debug.apk
+   gradlew assembleRelease
+   adb install -r app/build/outputs/apk/release/MicDroid-release.apk
    ```
+   Use the release build for everyday use. The debug build is debuggable, so
+   Android runs it much slower; it uses about twice the CPU while streaming. Both
+   are signed with the same local key, so either can replace the other without
+   losing the pairing.
 4. Open **MicDroid** and grant the microphone and notification permissions.
 5. If the app warns about battery optimization, tap **Disable optimization**.
    On Xiaomi/HyperOS this stops the system from ending the stream in the
@@ -233,8 +238,9 @@ python tools/sine_sender.py --freq 1000 --seconds 10 --drift-ppm 300
 # Fake Wi-Fi phone (pairs, encrypts) over a simulated bad network
 python tools/wifi_sender.py --seconds 30 --loss 2 --jitter 40 --spike-ms 150
 
-# Start streaming from the PC (permissions already granted)
+# Start or stop streaming from the PC (permissions already granted)
 adb shell am start -n com.local.micdroid/.MainActivity --es source RAW --ez start true
+adb shell am start -n com.local.micdroid/.MainActivity --ez stop true
 
 # The phone logs capture timing every 5 seconds
 adb logcat -s MicDroid:*

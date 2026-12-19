@@ -135,11 +135,13 @@ class MainActivity : ComponentActivity() {
         ) {
             MicForegroundService.start(this)
         }
+        if (intent.getBooleanExtra(EXTRA_STOP, false)) MicForegroundService.stop(this)
     }
 
     companion object {
         const val EXTRA_SOURCE = "source"
         const val EXTRA_START = "start"
+        const val EXTRA_STOP = "stop"
         const val EXTRA_CONNECTION = "connection"
         const val EXTRA_HOST = "host"
 

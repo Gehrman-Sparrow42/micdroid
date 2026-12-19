@@ -689,3 +689,19 @@ H5 ✓ (USB yolu değişmedi, v1), H6 ✓ (yukarıda).
 Kısa ek koşu (7 dk, ekran kapalı, Faz 6 sürümü): medyan 62 ms, p95 70 ms, en uzun boşluk 38 ms,
 gizleme %0.02. Sayaçtaki 8 underrun uygulama açılışından beri (öykünücü çalışırken dahil); bu koşuya
 ait olup olmadığı ayrılamadı. 30 dk koşusu kullanıcı isteğiyle kesildi.
+
+### Kaynak kullanımı (19 Aralık 2026, release APK, ekran kapalı)
+
+| Durum | Telefon CPU (tek çekirdek) | Telefon PSS | PC micdroid.exe | PC adb |
+|---|---|---|---|---|
+| Durdurulmuş | 0 | ~40-50 MB (önbellekte) | ~0.1 % | ~0 |
+| USB akış | 2.8 % | ~39 MB | 0.36 % | 0.9 % (adb sunucusu sesi taşıyor) |
+| Wi-Fi akış | 7.9 % | ~43 MB | 0.47 % | 0 |
+
+- Debug APK aynı işte iki kat CPU harcıyordu (USB 7.4 %, Wi-Fi 14 %): debuggable uygulamada ART
+  yorumlayıcıya düşüyor. Günlük kullanım için release APK (README güncellendi).
+- PC adb takibi 2 sn'de bir iki adb süreci başlatıyordu: ~2.7 % tek çekirdek, micdroid.exe'nin 5 katı.
+  Artık tek uzun ömürlü `adb track-devices`; tünel değişiklikte ve 30 sn'de bir kontrol ediliyor.
+  adb sunucusu öldürülünce tünel ~6 sn'de geri geldi.
+- Wi-Fi'ın USB'ye göre ek ~5 %'inin çoğu her 10 ms'lik paketteki `sendto` (çekirdek/sürücü); azaltmak
+  için paketleri büyütmek gecikme ekler, yapılmadı. Durdurulunca wakelock, servis, iş parçacığı yok.

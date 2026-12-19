@@ -1,8 +1,11 @@
-//! ADB watcher: finds adb.exe, polls connected devices every 2 s and makes
-//! sure `adb reverse tcp:5000 tcp:5000` is active on each of them.
+//! ADB watcher: finds adb.exe, follows device changes with
+//! `adb track-devices` and makes sure `adb reverse tcp:5000 tcp:5000` is
+//! active on each connected device.
 
-use std::path::PathBuf;
-use std::process::{Command, Output};
+use std::io::{BufReader, Read};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output, Stdio};
+use std::sync::mpsc::{self, RecvTimeoutError};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -11,7 +14,11 @@ use anyhow::{bail, Context, Result};
 use crate::server::PORT;
 use crate::state::{AdbStatus, Shared};
 
-const POLL: Duration = Duration::from_secs(2);
+/// With no device change, re-check the tunnels this often, in case something
+/// else removed them (e.g. `adb reverse --remove-all`).
+const RECHECK: Duration = Duration::from_secs(30);
+/// Retry interval while a device has no working tunnel yet.
+const RETRY: Duration = Duration::from_secs(2);
 
 pub fn spawn(shared: Arc<Shared>) {
     std::thread::Builder::new()
@@ -41,18 +48,87 @@ fn watcher(shared: Arc<Shared>) {
             log::info!("using adb at {}", adb.as_ref().unwrap().display());
         }
         let exe = adb.as_ref().unwrap();
-        match poll_once(exe) {
-            Ok(s) => set(&shared, s),
-            Err(e) => set(&shared, AdbStatus::Error(format!("{e:#}"))),
+        if let Err(e) = track(&shared, exe) {
+            set(&shared, AdbStatus::Error(format!("{e:#}")));
         }
-        std::thread::sleep(POLL);
+        // The adb server went away (or could not start); follow it again.
+        std::thread::sleep(RETRY);
     }
 }
 
-fn poll_once(adb: &PathBuf) -> Result<AdbStatus> {
-    let out = run(adb, &["devices"])?;
-    let text = String::from_utf8_lossy(&out.stdout);
-    let devices = parse_devices(&text);
+/// Follow `adb track-devices`: one long-lived adb process that the server
+/// tells about every device change. Polling `adb devices` + `reverse --list`
+/// every 2 s instead cost ~2.7 % of a core in short-lived adb processes.
+/// Returns when the stream ends (adb server stopped or restarted).
+fn track(shared: &Shared, adb: &Path) -> Result<()> {
+    let mut child = command(adb, &["track-devices"])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .context("running adb track-devices")?;
+    let stdout = child.stdout.take().expect("piped stdout");
+    let (tx, rx) = mpsc::channel();
+    let reader = std::thread::Builder::new()
+        .name("adb-track".into())
+        .spawn(move || {
+            let mut r = BufReader::new(stdout);
+            while let Ok(Some(devices)) = read_track_message(&mut r) {
+                if tx.send(devices).is_err() {
+                    break;
+                }
+            }
+        })
+        .context("spawning the adb-track thread")?;
+
+    let mut devices = None;
+    let mut wait = RECHECK;
+    loop {
+        match rx.recv_timeout(wait) {
+            Ok(d) => devices = Some(d),
+            Err(RecvTimeoutError::Timeout) => {}
+            Err(RecvTimeoutError::Disconnected) => break,
+        }
+        let Some(d) = &devices else { continue };
+        let status = tunnel(adb, d).unwrap_or_else(|e| AdbStatus::Error(format!("{e:#}")));
+        let healthy = matches!(status, AdbStatus::Tunneled(_) | AdbStatus::NoDevice);
+        wait = if healthy { RECHECK } else { RETRY };
+        set(shared, status);
+    }
+
+    let _ = child.kill();
+    let mut err = String::new();
+    if let Some(mut e) = child.stderr.take() {
+        let _ = e.read_to_string(&mut err);
+    }
+    let _ = child.wait();
+    let _ = reader.join();
+    let err = err.trim();
+    if !err.is_empty() {
+        bail!("{err}");
+    }
+    Ok(())
+}
+
+/// Read one `track-devices` message: 4 hex digits of length, then that many
+/// bytes of `serial<TAB>state` lines. `None` at the end of the stream.
+fn read_track_message(r: &mut impl Read) -> std::io::Result<Option<Vec<(String, String)>>> {
+    let mut len = [0u8; 4];
+    match r.read_exact(&mut len) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => return Ok(None),
+        Err(e) => return Err(e),
+    }
+    let len = std::str::from_utf8(&len)
+        .ok()
+        .and_then(|h| usize::from_str_radix(h, 16).ok())
+        .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidData, "bad track-devices length"))?;
+    let mut body = vec![0u8; len];
+    r.read_exact(&mut body)?;
+    Ok(Some(parse_device_lines(&String::from_utf8_lossy(&body))))
+}
+
+/// Make sure every connected device has the reverse tunnel.
+fn tunnel(adb: &Path, devices: &[(String, String)]) -> Result<AdbStatus> {
     if devices.is_empty() {
         return Ok(AdbStatus::NoDevice);
     }
@@ -64,10 +140,10 @@ fn poll_once(adb: &PathBuf) -> Result<AdbStatus> {
             problems.push(format!("{serial}: {state}"));
             continue;
         }
-        let list = run(adb, &["-s", &serial, "reverse", "--list"])?;
+        let list = run(adb, &["-s", serial, "reverse", "--list"])?;
         let present = reverse_present(&String::from_utf8_lossy(&list.stdout), &spec);
         if !present {
-            let r = run(adb, &["-s", &serial, "reverse", &spec, &spec])?;
+            let r = run(adb, &["-s", serial, "reverse", &spec, &spec])?;
             if !r.status.success() {
                 problems.push(format!(
                     "{serial}: reverse failed: {}",
@@ -77,7 +153,7 @@ fn poll_once(adb: &PathBuf) -> Result<AdbStatus> {
             }
             log::info!("adb reverse {spec} {spec} set up on {serial}");
         }
-        tunneled.push(serial);
+        tunneled.push(serial.clone());
     }
     if tunneled.is_empty() {
         Ok(AdbStatus::Unauthorized(problems.join(", ")))
@@ -94,11 +170,9 @@ pub fn reverse_present(list: &str, spec: &str) -> bool {
     })
 }
 
-/// Parse `adb devices` output into (serial, state) pairs.
-pub fn parse_devices(text: &str) -> Vec<(String, String)> {
+/// Parse `serial<whitespace>state` lines into (serial, state) pairs.
+fn parse_device_lines(text: &str) -> Vec<(String, String)> {
     text.lines()
-        .skip_while(|l| !l.starts_with("List of devices"))
-        .skip(1)
         .filter_map(|l| {
             let mut it = l.split_whitespace();
             Some((it.next()?.to_string(), it.next()?.to_string()))
@@ -106,7 +180,8 @@ pub fn parse_devices(text: &str) -> Vec<(String, String)> {
         .collect()
 }
 
-fn run(adb: &PathBuf, args: &[&str]) -> Result<Output> {
+/// An adb command that opens no console window.
+fn command(adb: &Path, args: &[&str]) -> Command {
     let mut cmd = Command::new(adb);
     cmd.args(args);
     #[cfg(windows)]
@@ -115,13 +190,13 @@ fn run(adb: &PathBuf, args: &[&str]) -> Result<Output> {
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
         cmd.creation_flags(CREATE_NO_WINDOW);
     }
-    let out = cmd
+    cmd
+}
+
+fn run(adb: &Path, args: &[&str]) -> Result<Output> {
+    command(adb, args)
         .output()
-        .with_context(|| format!("running adb {}", args.join(" ")))?;
-    if !out.status.success() && args.first() == Some(&"devices") {
-        bail!("{}", String::from_utf8_lossy(&out.stderr).trim());
-    }
-    Ok(out)
+        .with_context(|| format!("running adb {}", args.join(" ")))
 }
 
 /// Look for adb.exe: next to our exe (portable bundle), then PATH, then the
@@ -166,17 +241,21 @@ mod tests {
     use super::*;
 
     #[test]
-    fn parses_devices() {
-        let out = "* daemon started successfully\r\nList of devices attached\r\nAQFAW8DE\tdevice\r\nemulator-5554\tunauthorized\r\n\r\n";
-        let d = parse_devices(out);
+    fn reads_track_devices_messages() {
+        // As printed by `adb track-devices`: a change, then "no devices".
+        let mut stream: &[u8] = b"0033AQFAW8DEJNNRYLAY\tdevice\nemulator-5554\tunauthorized\n0000";
+        let first = read_track_message(&mut stream).unwrap().unwrap();
         assert_eq!(
-            d,
+            first,
             vec![
-                ("AQFAW8DE".into(), "device".into()),
+                ("AQFAW8DEJNNRYLAY".into(), "device".into()),
                 ("emulator-5554".into(), "unauthorized".into())
             ]
         );
-        assert!(parse_devices("List of devices attached\n\n").is_empty());
+        assert!(read_track_message(&mut stream).unwrap().unwrap().is_empty());
+        assert!(read_track_message(&mut stream).unwrap().is_none());
+        assert!(read_track_message(&mut &b"zz"[..]).unwrap().is_none());
+        assert!(read_track_message(&mut &b"00zz"[..]).is_err());
     }
 
     #[test]
