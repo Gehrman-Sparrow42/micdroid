@@ -48,8 +48,10 @@ flowchart LR
   It uses AAudio's low-latency path for Mic and Raw, and the VoIP path for Voice.
   These avoid the ~200 ms batching some phones (seen on MediaTek/HyperOS) apply
   to ordinary capture while the screen is off.
-- **Three capture modes:** *Voice* (noise suppression and echo cancellation),
-  *Mic* (standard tuning), and *Raw* (unprocessed, no automatic gain).
+- **Three capture modes:** *Raw* (the default: unprocessed, no automatic gain),
+  *Voice* (noise suppression and echo cancellation), and *Mic* (standard tuning).
+- **Dim black theme** on both apps: true black backgrounds keep OLED pixels off,
+  and text and colours are toned down for use in the dark.
 - **Latency presets:** Low latency, Balanced, Stable, and Custom. On Wi-Fi the
   buffer grows with the jitter it measures. *Stable* also sends every frame twice.
 - **Pair once, then no cable.** The phone pairs through the USB cable on its own

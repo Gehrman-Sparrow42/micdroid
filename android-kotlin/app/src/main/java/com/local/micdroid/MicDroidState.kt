@@ -61,7 +61,7 @@ object MicDroidState {
     val link = MutableStateFlow(Link.STOPPED)
     val level = MutableStateFlow(0f)
     val muted = MutableStateFlow(false)
-    val source = MutableStateFlow(SourceMode.VOICE)
+    val source = MutableStateFlow(SourceMode.RAW)
     val errorMessage = MutableStateFlow<String?>(null)
     val bytesSent = MutableStateFlow(0L)
     val connection = MutableStateFlow(Connection.USB)
@@ -89,7 +89,7 @@ object MicDroidState {
         val p = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
         muted.value = p.getBoolean("muted", false)
         source.value = runCatching { SourceMode.valueOf(p.getString("source", null) ?: "") }
-            .getOrDefault(SourceMode.VOICE)
+            .getOrDefault(SourceMode.RAW)
         wantStreaming = p.getBoolean("want_streaming", false)
         connection.value = runCatching { Connection.valueOf(p.getString("connection", null) ?: "") }
             .getOrDefault(Connection.AUTO)

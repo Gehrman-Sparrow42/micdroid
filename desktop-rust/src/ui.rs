@@ -17,9 +17,48 @@ use crate::net;
 use crate::settings::{Settings, FPS_CHOICES};
 use crate::state::{AdbStatus, OutputStatus};
 
-const GREEN: Color32 = Color32::from_rgb(60, 200, 90);
-const AMBER: Color32 = Color32::from_rgb(230, 180, 40);
-const RED: Color32 = Color32::from_rgb(220, 70, 60);
+// Status colours, dimmed for the black theme.
+const GREEN: Color32 = Color32::from_rgb(46, 148, 70);
+const AMBER: Color32 = Color32::from_rgb(176, 138, 44);
+const RED: Color32 = Color32::from_rgb(176, 70, 60);
+const GREY: Color32 = Color32::from_rgb(85, 85, 85);
+const MARKER_BLUE: Color32 = Color32::from_rgb(70, 105, 160);
+
+/// Always dark, on true black so OLED pixels stay off, with dimmed text and
+/// controls (the window usually sits next to a game or a call at night).
+fn oled_visuals() -> egui::Visuals {
+    use egui::{Shadow, Stroke};
+    let grey = Color32::from_gray;
+    let mut v = egui::Visuals::dark();
+    v.panel_fill = Color32::BLACK;
+    v.window_fill = Color32::BLACK;
+    v.window_stroke = Stroke::new(1.0, grey(34));
+    v.window_shadow = Shadow::NONE;
+    v.popup_shadow = Shadow::NONE;
+    v.extreme_bg_color = grey(14);
+    v.faint_bg_color = grey(8);
+    v.hyperlink_color = Color32::from_rgb(95, 130, 185);
+    v.warn_fg_color = AMBER;
+    v.error_fg_color = RED;
+    v.selection.bg_fill = Color32::from_rgb(28, 48, 80);
+    v.selection.stroke = Stroke::new(1.0, Color32::from_rgb(110, 145, 200));
+
+    let w = &mut v.widgets;
+    // (background, weak background, border, text) for each widget state.
+    for (state, bg, weak, border, text) in [
+        (&mut w.noninteractive, 10, 10, 30, 165),
+        (&mut w.inactive, 24, 20, 40, 175),
+        (&mut w.hovered, 36, 32, 70, 195),
+        (&mut w.active, 48, 44, 90, 200),
+        (&mut w.open, 28, 28, 50, 190),
+    ] {
+        state.bg_fill = grey(bg);
+        state.weak_bg_fill = grey(weak);
+        state.bg_stroke.color = grey(border);
+        state.fg_stroke.color = grey(text);
+    }
+    v
+}
 
 /// A peak meter with smoothing and peak hold.
 #[derive(Default)]
@@ -88,8 +127,8 @@ impl App {
                 }
             }
         }
-        #[cfg(not(windows))]
-        let _ = cc;
+        cc.egui_ctx.set_theme(egui::ThemePreference::Dark);
+        cc.egui_ctx.set_visuals_of(egui::Theme::Dark, oled_visuals());
         let last_bytes = ctl.shared.bytes_received.load(Ordering::Relaxed);
         Self {
             devices: ctl.output_devices(),
@@ -169,7 +208,7 @@ fn level_meter(ui: &mut egui::Ui, label: &str, m: &Meter, grey: bool, marker: Op
         p.rect_filled(rect, 3.0, ui.visuals().extreme_bg_color);
         let fill = rect.with_max_x(rect.min.x + rect.width() * to_x(m.level));
         let color = if grey {
-            Color32::GRAY
+            GREY
         } else if m.level > 0.89 {
             RED
         } else if m.level > 0.5 {
@@ -187,7 +226,7 @@ fn level_meter(ui: &mut egui::Ui, label: &str, m: &Meter, grey: bool, marker: Op
             let mx = rect.min.x + rect.width() * to_x(lin);
             p.line_segment(
                 [egui::pos2(mx, rect.min.y - 2.0), egui::pos2(mx, rect.max.y + 2.0)],
-                egui::Stroke::new(2.0, Color32::from_rgb(80, 150, 255)),
+                egui::Stroke::new(2.0, MARKER_BLUE),
             );
         }
         let db = 20.0 * m.level.max(1e-5).log10();
@@ -611,7 +650,7 @@ fn processing_section(ui: &mut egui::Ui, s: &mut Settings, gate_open: bool, redu
         ui.checkbox(&mut s.gate_enabled, "Noise gate")
             .on_hover_text("Silences the mic while your level stays below the threshold (background hum, keyboard, fans).");
         if s.gate_enabled {
-            let (c, t) = if gate_open { (GREEN, "open") } else { (Color32::GRAY, "closed") };
+            let (c, t) = if gate_open { (GREEN, "open") } else { (GREY, "closed") };
             ui.colored_label(c, t);
         }
     });

@@ -12,10 +12,10 @@ import android.util.Log
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
+import androidx.activity.SystemBarStyle
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.Canvas
-import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -44,9 +44,6 @@ import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.darkColorScheme
-import androidx.compose.material3.dynamicDarkColorScheme
-import androidx.compose.material3.dynamicLightColorScheme
-import androidx.compose.material3.lightColorScheme
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -79,7 +76,12 @@ class MainActivity : ComponentActivity() {
         // (e.g. after the process was killed) the original launch intent is
         // replayed and must not act again.
         if (savedInstanceState == null) handleIntent(intent)
-        enableEdgeToEdge()
+        // Light status/navigation bar icons on the black background, whatever
+        // the system theme is.
+        enableEdgeToEdge(
+            statusBarStyle = SystemBarStyle.dark(android.graphics.Color.TRANSPARENT),
+            navigationBarStyle = SystemBarStyle.dark(android.graphics.Color.TRANSPARENT),
+        )
         setContent { MicDroidTheme { MicDroidScreen() } }
     }
 
@@ -150,22 +152,49 @@ class MainActivity : ComponentActivity() {
     }
 }
 
+/**
+ * Always dark, on true black so OLED pixels stay off, with dimmed text and
+ * accents: the app is mostly glanced at in the dark, next to a PC screen.
+ */
+private val OledColors = darkColorScheme(
+    primary = Color(0xFF4A6694),
+    onPrimary = Color(0xFFD2D2D2),
+    primaryContainer = Color(0xFF18223A),
+    onPrimaryContainer = Color(0xFFAEBBD2),
+    secondary = Color(0xFF6C7889),
+    onSecondary = Color(0xFF0A0A0A),
+    secondaryContainer = Color(0xFF1A212C),
+    onSecondaryContainer = Color(0xFFB2BBC8),
+    background = Color.Black,
+    onBackground = Color(0xFFB9B9B9),
+    surface = Color.Black,
+    onSurface = Color(0xFFB9B9B9),
+    surfaceVariant = Color(0xFF161616),
+    onSurfaceVariant = Color(0xFF8A8A8A),
+    surfaceDim = Color.Black,
+    surfaceBright = Color(0xFF1C1C1C),
+    surfaceContainerLowest = Color.Black,
+    surfaceContainerLow = Color(0xFF0A0A0A),
+    surfaceContainer = Color(0xFF0E0E0E),
+    surfaceContainerHigh = Color(0xFF121212),
+    surfaceContainerHighest = Color(0xFF151515),
+    outline = Color(0xFF3A3A3A),
+    outlineVariant = Color(0xFF242424),
+    error = Color(0xFFB8635A),
+    onError = Color.Black,
+    errorContainer = Color(0xFF2A1210),
+    onErrorContainer = Color(0xFFD8B0AA),
+)
+
 @Composable
 private fun MicDroidTheme(content: @Composable () -> Unit) {
-    val dark = isSystemInDarkTheme()
-    val ctx = LocalContext.current
-    val scheme = when {
-        Build.VERSION.SDK_INT >= Build.VERSION_CODES.S ->
-            if (dark) dynamicDarkColorScheme(ctx) else dynamicLightColorScheme(ctx)
-        dark -> darkColorScheme()
-        else -> lightColorScheme()
-    }
-    MaterialTheme(colorScheme = scheme, content = content)
+    MaterialTheme(colorScheme = OledColors, content = content)
 }
 
-private val GREEN = Color(0xFF3CC85A)
-private val AMBER = Color(0xFFE6B428)
-private val RED = Color(0xFFDC463C)
+// Status colours, dimmed to match the theme.
+private val GREEN = Color(0xFF2F9447)
+private val AMBER = Color(0xFFB08A2C)
+private val RED = Color(0xFFB0463C)
 
 @SuppressLint("BatteryLife")
 @Composable
@@ -499,7 +528,7 @@ private fun LevelMeter(level: Float, muted: Boolean) {
     val db = if (level <= 1e-5f) -100f else 20f * log10(level)
     val frac = ((db + 60f) / 60f).coerceIn(0f, 1f)
     val fill = when {
-        muted -> Color.Gray
+        muted -> Color(0xFF555555)
         level > 0.89f -> RED
         level > 0.5f -> AMBER
         else -> GREEN
