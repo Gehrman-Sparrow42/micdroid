@@ -11,7 +11,7 @@ enum class Link {
     STOPPED,
     /** Trying to reach the PC through the adb tunnel. */
     CONNECTING,
-    /** Tunnel or PC app not available; retrying every second. */
+    /** Tunnel or PC app not available; retrying every second, microphone off after a few seconds. */
     NO_PC,
     /** PC acknowledged the hello; audio is flowing. */
     STREAMING,

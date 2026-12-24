@@ -59,9 +59,11 @@ flowchart LR
 - **Standby when nobody listens.** With no app recording from "CABLE Output"
   for 10 minutes (Discord, OBS and the like closed), the phone turns its
   microphone off and drops its wake locks. It comes back within about a second
-  once an app starts recording. If the PC is unreachable for 10 minutes, the
-  phone also goes on standby and checks once a minute, or right away when the
-  screen turns on or the cable goes in.
+  once an app starts recording.
+- **No PC, no microphone.** When the PC shuts down or the connection drops, the
+  microphone goes off after 5 seconds and comes back when the PC answers. After
+  10 minutes the phone also drops its wake locks and checks once a minute, or
+  right away when the screen turns on or the cable goes in.
 - **Tray app.** Starts with Windows. The icon colour shows the state: grey for
   no phone, amber for waiting, green for streaming, red for muted or error.
 - **Optional processing**, off by default: a noise gate, and a hard limiter with

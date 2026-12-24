@@ -14,17 +14,32 @@ import java.util.concurrent.Semaphore
 import java.util.concurrent.TimeUnit
 
 /**
+ * Decides whether the microphone may be open: while a PC is connected and for
+ * [graceMs] after losing it (or after the start), so a short reconnect does
+ * not close and reopen it. Nobody hears the audio beyond that.
+ */
+internal class MicGate(startedAt: Long, private val graceMs: Long = 5000) {
+    private var lastConnected = startedAt
+
+    fun open(now: Long, connected: Boolean): Boolean {
+        if (connected) lastConnected = now
+        return now - lastConnected < graceMs
+    }
+}
+
+/**
  * Reads the microphone in 10 ms chunks on a high-priority thread and sends
  * them to the PC over the selected connection: USB (`adb reverse` tunnel,
  * protocol v1) or Wi-Fi (protocol v2).
  *
  * Connecting happens on a separate thread so an unreachable PC never stalls
- * the capture loop; the mic keeps running while disconnected so the level
- * meter stays live. Any failure reconnects after a second.
+ * the capture loop. Any failure reconnects after a second. Without a PC the
+ * microphone is only kept open for a few seconds ([MicGate]), enough to move
+ * from USB to Wi-Fi without a gap.
  *
- * Standby turns the microphone off (and lets the service drop its wake
- * locks) when the PC says no app records from it, or when no PC has been
- * reachable for [NO_PC_STANDBY_MS]; see [StandbyReason].
+ * Standby lets the service drop its wake locks as well: when the PC says no
+ * app records from it (microphone off), or when no PC has been reachable for
+ * [NO_PC_STANDBY_MS] (slow retries); see [StandbyReason].
  */
 class AudioStreamer(private val context: Context) {
     @Volatile private var running = false
@@ -112,7 +127,7 @@ class AudioStreamer(private val context: Context) {
      *
      * The PC may put the link on standby; a link lost on standby keeps the
      * microphone off while reconnecting. With no PC for [NO_PC_STANDBY_MS]
-     * the microphone goes off too and retries slow down to [NO_PC_RETRY_MS].
+     * retries slow down to [NO_PC_RETRY_MS].
      */
     private fun connectLoop() {
         var params: Pair<Connection, String>? = null
@@ -305,16 +320,23 @@ class AudioStreamer(private val context: Context) {
         var sent = 0L
         var stats: StreamStats? = null
         var lastPosAt = 0L
+        val gate = MicGate(SystemClock.elapsedRealtime())
         val power = context.getSystemService(Context.POWER_SERVICE) as PowerManager
 
         try {
             while (running) {
-                if (standby != null) {
+                val wanted = gate.open(SystemClock.elapsedRealtime(), link?.alive == true)
+                if (standby != null || !wanted) {
                     if (capture != null) {
                         capture.close()
                         capture = null
-                        Log.i(TAG, "microphone off (standby)")
+                        Log.i(TAG, if (standby != null) "microphone off (standby)" else "microphone off (no PC)")
                         MicDroidState.level.value = 0f
+                    }
+                    if (MicDroidState.link.value == Link.MIC_ERROR) {
+                        // Not trying the microphone any more: show the missing PC instead.
+                        MicDroidState.errorMessage.value = null
+                        MicDroidState.link.value = Link.CONNECTING
                     }
                     SystemClock.sleep(STANDBY_POLL_MS)
                     continue
@@ -412,7 +434,7 @@ class AudioStreamer(private val context: Context) {
         private const val USB_PROBE_MS = 3000L
         /** How often standby is checked; also bounds how long resuming takes. */
         private const val STANDBY_POLL_MS = 200L
-        /** No PC reachable for this long: microphone off, slow retries. */
+        /** No PC reachable for this long: wake locks off, slow retries. */
         private const val NO_PC_STANDBY_MS = 10 * 60_000L
         private const val NO_PC_RETRY_MS = 60_000L
         /** Sticky system broadcast with the cable state (extra `connected`); not in the public SDK constants. */

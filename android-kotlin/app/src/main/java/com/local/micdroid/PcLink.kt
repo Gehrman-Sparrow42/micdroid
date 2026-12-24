@@ -52,13 +52,25 @@ private const val CONTROL_SILENCE_MS = 4000
 /** On standby the PC pings every 20 s. */
 private const val CONTROL_SILENCE_STANDBY_MS = 70_000
 
+/**
+ * A USB write blocked for this long means the PC stopped reading (e.g. it went
+ * to sleep with the cable in). Protocol v1 has no ping that would notice.
+ */
+private const val USB_STALL_MS = 3000
+
 /** Protocol v1: raw PCM over TCP through the `adb reverse` tunnel. */
 class UsbLink private constructor(private val socket: Socket) : PcLink {
     private val out: OutputStream = socket.getOutputStream()
     private var bytes = ByteArray(0)
     @Volatile private var failed = false
+    /** When the write in progress started, 0 between writes. */
+    @Volatile private var writingSince = 0L
 
-    override val alive get() = !failed
+    override val alive: Boolean
+        get() {
+            val since = writingSince
+            return !failed && (since == 0L || SystemClock.elapsedRealtime() - since < USB_STALL_MS)
+        }
     override val description = "USB"
     @Volatile override var standby = false
         private set
@@ -95,11 +107,14 @@ class UsbLink private constructor(private val socket: Socket) : PcLink {
     override fun send(pcm: ShortArray, n: Int, muted: Boolean) {
         if (bytes.size < n * 2) bytes = ByteArray(n * 2)
         if (muted) bytes.fill(0, 0, n * 2) else Protocol.pcmToLe(pcm, n, bytes)
+        writingSince = SystemClock.elapsedRealtime()
         try {
             out.write(bytes, 0, n * 2)
         } catch (e: IOException) {
             failed = true
             throw e
+        } finally {
+            writingSince = 0L
         }
     }
 

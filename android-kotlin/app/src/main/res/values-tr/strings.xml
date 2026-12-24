@@ -13,9 +13,9 @@
     <string name="link_mic_error">Mikrofon hatası</string>
     <string name="link_standby">Beklemede</string>
     <string name="hint_standby_idle">PC\'de mikrofonu kullanan bir uygulama yok, bu yüzden mikrofon kapalı. Discord, OBS ya da başka bir uygulama kayda başlayınca kendiliğinden açılır.</string>
-    <string name="hint_standby_no_pc">PC\'ye 10 dakikadır ulaşılamıyor, bu yüzden mikrofon kapalı. Dakikada bir deneniyor; ekranı açmak ya da kabloyu takmak hemen dener.</string>
+    <string name="hint_standby_no_pc">PC\'ye 10 dakikadır ulaşılamıyor. Mikrofon kapalı. Dakikada bir deneniyor; ekranı açmak ya da kabloyu takmak hemen dener.</string>
     <string name="hint_stopped">USB kablosunu tak ve Başlat\'a bas.</string>
-    <string name="hint_no_pc">PC\'de MicDroid uygulamasını aç ve kabloyu tak (USB hata ayıklama açık olmalı). Her saniye yeniden deneniyor.</string>
+    <string name="hint_no_pc">PC\'de MicDroid uygulamasını aç ve kabloyu tak (USB hata ayıklama açık olmalı). Her saniye yeniden deneniyor; PC bulunana kadar mikrofon kapalı kalır.</string>
     <string name="hint_streaming">Ekranı kilitleyebilirsin; aktarım devam eder.</string>
     <string name="permission_denied">Mikrofon izni gerekli.</string>
     <string name="source_title">Ses işleme</string>
@@ -31,13 +31,13 @@
     <string name="pc_address">PC adresi</string>
     <string name="pc_address_hint">PC\'yi otomatik bulmak için boş bırak.</string>
     <string name="hint_stopped_wifi">Başlat\'a bas. Telefon PC\'yi ağda bulur (önce bir kez USB ile eşleştir).</string>
-    <string name="hint_no_pc_wifi">PC ile aynı Wi-Fi\'da mısın? PC uygulamasında \"Allow Wi-Fi connections\" açık mı? Her saniye yeniden deneniyor.</string>
+    <string name="hint_no_pc_wifi">PC ile aynı Wi-Fi\'da mısın? PC uygulamasında \"Allow Wi-Fi connections\" açık mı? Her saniye yeniden deneniyor; PC bulunana kadar mikrofon kapalı kalır.</string>
     <string name="err_not_paired">Bu PC ile eşleşmemiş. Eşleştirmek için telefonu PC\'ye bir kez USB kablosuyla bağla (USB hata ayıklama açık), sonra Wi-Fi kullan.</string>
     <string name="err_no_pc_found">Bu ağda PC uygulaması bulunamadı. PC uygulamasında \"Allow Wi-Fi connections\" açık mı, telefon aynı ağda mı?</string>
     <string name="connection_auto">Otomatik</string>
     <string name="connection_auto_hint">Kablo takılıyken USB, değilken Wi-Fi. Kendiliğinden geçer.</string>
     <string name="hint_stopped_auto">Başlat\'a bas. Kablo takılıysa USB, değilse Wi-Fi kullanılır.</string>
-    <string name="hint_no_pc_auto">USB kablosunu tak ya da PC uygulamasında \"Allow Wi-Fi connections\" açık mı bak. Yeniden deneniyor.</string>
+    <string name="hint_no_pc_auto">USB kablosunu tak ya da PC uygulamasında \"Allow Wi-Fi connections\" açık mı bak. Yeniden deneniyor; PC bulunana kadar mikrofon kapalı kalır.</string>
     <string name="band_24">2.4 GHz</string>
     <string name="band_5">5 GHz</string>
     <string name="band_6">6 GHz</string>
