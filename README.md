@@ -184,6 +184,7 @@ Open the window from the tray icon. Settings save automatically.
 | Start with Windows | On | Starts hidden in the tray |
 
 Settings, paired phones, and the log live in `%LOCALAPPDATA%\micdroid\`.
+The log of the previous run is kept as `micdroid.previous.log`.
 Closing the window keeps MicDroid in the tray; use **Quit** to stop it.
 
 ## Troubleshooting

@@ -21,6 +21,7 @@ use crate::measure::{ClockSync, Histogram, Window};
 use crate::pipeline::Pipeline;
 use crate::playout::Playout;
 use crate::proto::{self, AudioHeader, Msg, StreamConfig, CODEC_PCM16, FLAG_ENCRYPTED, HEADER_LEN, TYPE_AUDIO};
+use crate::server::contain_panic;
 use crate::state::{ClientInfo, Shared};
 
 /// Control link is considered dead after this long without any message
@@ -501,7 +502,7 @@ pub fn run_session(
     let (tx, rx) = mpsc::channel();
     route.set(session_id, tx.clone(), AudioCipher::new(&audio_key));
     let rejected_before = shared.udp_rejected.load(Ordering::Relaxed);
-    let result = (|| {
+    let result = contain_panic(|| {
         let mut config = stream_config(shared);
         proto::write_msg(
             &mut stream,
@@ -552,13 +553,14 @@ pub fn run_session(
 
         let _timer = HighResTimer::new();
         session_loop(&mut stream, &rx, rate, &device_id, shared, prod, &mut config)
-    })();
+    });
     route.clear(session_id);
     let rejected = shared.udp_rejected.load(Ordering::Relaxed) - rejected_before;
     if rejected > 0 {
         log::info!("dropped {rejected} datagrams during the session (forged, replayed, or for another session)");
     }
     let _ = stream.shutdown(std::net::Shutdown::Both);
+    shared.phone_standby.store(false, Ordering::Relaxed);
     *shared.client.lock().unwrap() = None;
     shared.input_rate.store(0, Ordering::Relaxed);
     shared.transport.store(Transport::None as u8, Ordering::Relaxed);

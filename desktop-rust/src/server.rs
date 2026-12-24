@@ -9,11 +9,12 @@
 
 use std::io::{ErrorKind, Read, Write};
 use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
+use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use anyhow::{bail, Context, Result};
+use anyhow::{anyhow, bail, Context, Result};
 use ringbuf::HeapProd;
 
 use crate::latency::Transport;
@@ -143,6 +144,13 @@ fn take_over(active: &ActiveConn, stream: &TcpStream) -> u64 {
     my_id
 }
 
+/// Run the body of a session so that a panic ends only this session. The
+/// caller's cleanup still runs, which closes the connection (the phone then
+/// reconnects) and keeps the producer lock usable for the next session.
+pub fn contain_panic(session: impl FnOnce() -> Result<()>) -> Result<()> {
+    catch_unwind(AssertUnwindSafe(session)).unwrap_or_else(|_| Err(anyhow!("the session crashed")))
+}
+
 fn release(active: &ActiveConn, my_id: u64) {
     let mut a = active.lock().unwrap();
     if a.as_ref().is_some_and(|(id, _)| *id == my_id) {
@@ -226,7 +234,7 @@ fn handle_v1(
         addr: peer.ip().to_string(),
     });
 
-    let result = receive_loop(&mut stream, hello, shared, &mut prod);
+    let result = contain_panic(|| receive_loop(&mut stream, hello, shared, &mut prod));
     shared.phone_standby.store(false, Ordering::Relaxed);
 
     *shared.client.lock().unwrap() = None;
@@ -347,6 +355,21 @@ mod tests {
         b[8..12].copy_from_slice(&rate.to_le_bytes());
         b[12..14].copy_from_slice(&bits.to_le_bytes());
         b
+    }
+
+    #[test]
+    fn a_crashed_session_leaves_the_producer_usable() {
+        let producer = Mutex::new(0);
+        {
+            let mut prod = producer.lock().unwrap();
+            let result = contain_panic(|| {
+                *prod = 1;
+                panic!("test panic");
+            });
+            assert!(result.is_err());
+        }
+        assert_eq!(*producer.lock().unwrap(), 1);
+        assert!(contain_panic(|| Ok(())).is_ok());
     }
 
     #[test]

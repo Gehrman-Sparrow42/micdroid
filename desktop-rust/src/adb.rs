@@ -102,11 +102,22 @@ fn track(shared: &Shared, adb: &Path) -> Result<()> {
     }
     let _ = child.wait();
     let _ = reader.join();
-    let err = err.trim();
+    let err = without_startup_notices(&err);
     if !err.is_empty() {
         bail!("{err}");
     }
     Ok(())
+}
+
+/// Drop the lines adb prints when it starts its own server, such as
+/// `* daemon not running; starting now at tcp:5037`. They are not errors.
+fn without_startup_notices(stderr: &str) -> String {
+    let lines: Vec<&str> = stderr
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty() && !l.starts_with("* daemon not running") && !l.starts_with("* daemon started"))
+        .collect();
+    lines.join("\n")
 }
 
 /// Read one `track-devices` message: 4 hex digits of length, then that many
@@ -256,6 +267,14 @@ mod tests {
         assert!(read_track_message(&mut stream).unwrap().is_none());
         assert!(read_track_message(&mut &b"zz"[..]).unwrap().is_none());
         assert!(read_track_message(&mut &b"00zz"[..]).is_err());
+    }
+
+    #[test]
+    fn startup_notices_are_not_errors() {
+        let notices = "* daemon not running; starting now at tcp:5037\r\n* daemon started successfully\r\n";
+        assert_eq!(without_startup_notices(notices), "");
+        let failed = format!("{notices}adb.exe: failed to check server version: cannot connect to daemon\r\n");
+        assert_eq!(without_startup_notices(&failed), "adb.exe: failed to check server version: cannot connect to daemon");
     }
 
     #[test]
