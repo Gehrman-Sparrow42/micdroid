@@ -2,6 +2,7 @@
 //! VB-Cable: "CABLE Output"), so the phone can stand by while nobody uses the
 //! microphone (`Shared::standby_wanted`).
 
+use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -22,6 +23,8 @@ use crate::state::{Listeners, OutputStatus, Shared};
 /// How often the sessions are checked; also the delay before a phone in
 /// standby is told to resume once an app starts recording.
 const POLL: Duration = Duration::from_secs(1);
+/// The same until the output device has been opened after the app started.
+const STARTUP_POLL: Duration = Duration::from_millis(50);
 
 pub fn spawn(shared: Arc<Shared>) {
     std::thread::Builder::new()
@@ -35,20 +38,25 @@ fn run(shared: &Shared) {
         Ok(w) => w,
         Err(e) => {
             log::warn!("cannot watch recording apps (standby disabled): {e}");
+            shared.listeners_checked.store(true, Ordering::Release);
             return;
         }
     };
     loop {
-        let device = match &*shared.output.lock().unwrap() {
-            OutputStatus::Running { device, .. } => Some(device.clone()),
+        let output = shared.output.lock().unwrap().clone();
+        let device = match &output {
+            OutputStatus::Running { device, .. } => Some(device),
             _ => None,
         };
         let apps = device
-            .as_deref()
-            .and_then(capture_twin)
+            .and_then(|d| capture_twin(d))
             .and_then(|twin| watcher.recording_apps(&twin));
         update(shared, apps);
-        std::thread::sleep(POLL);
+        if !matches!(output, OutputStatus::Closed) {
+            shared.listeners_checked.store(true, Ordering::Release);
+        }
+        let checked = shared.listeners_checked.load(Ordering::Relaxed);
+        std::thread::sleep(if checked { POLL } else { STARTUP_POLL });
     }
 }
 
@@ -59,21 +67,21 @@ pub fn capture_twin(render: &str) -> Option<String> {
     render.contains("Input").then(|| render.replacen("Input", "Output", 1))
 }
 
+/// The state after a check that found `apps` (None: not a virtual cable).
+fn next_state(cur: &Listeners, apps: Option<Vec<String>>, now: Instant) -> Listeners {
+    let Some(apps) = apps else { return Listeners::Unknown };
+    let idle_since = match cur {
+        _ if !apps.is_empty() => None,
+        Listeners::Known { apps: before, .. } if !before.is_empty() => Some(now),
+        Listeners::Known { idle_since, .. } => *idle_since,
+        Listeners::Unknown => None,
+    };
+    Listeners::Known { apps, idle_since }
+}
+
 fn update(shared: &Shared, apps: Option<Vec<String>>) {
     let mut cur = shared.listeners.lock().unwrap();
-    let next = match apps {
-        None => Listeners::Unknown,
-        Some(apps) => {
-            let idle_since = if !apps.is_empty() {
-                None
-            } else if let Listeners::Known { idle_since: Some(t), .. } = &*cur {
-                Some(*t)
-            } else {
-                Some(Instant::now())
-            };
-            Listeners::Known { apps, idle_since }
-        }
-    };
+    let next = next_state(&cur, apps, Instant::now());
     let apps_of = |l: &Listeners| match l {
         Listeners::Known { apps, .. } => Some(apps.clone()),
         Listeners::Unknown => None,
@@ -177,6 +185,26 @@ mod tests {
             Some("CABLE Output (VB-Audio Virtual Cable)")
         );
         assert_eq!(capture_twin("Speakers (Realtek(R) Audio)"), None);
+    }
+
+    #[test]
+    fn idle_time_starts_when_an_app_stops_recording() {
+        let idle = |l: &Listeners| match l {
+            Listeners::Known { idle_since, .. } => *idle_since,
+            Listeners::Unknown => panic!("unknown"),
+        };
+        let t0 = Instant::now();
+        let at = |s| t0 + Duration::from_secs(s);
+        // Nothing has recorded since the PC app started: no idle time to wait for.
+        let l = next_state(&Listeners::Unknown, Some(vec![]), at(0));
+        assert_eq!(idle(&l), None);
+        let l = next_state(&l, Some(vec!["Discord.exe".into()]), at(1));
+        assert_eq!(idle(&l), None);
+        let l = next_state(&l, Some(vec![]), at(2));
+        assert_eq!(idle(&l), Some(at(2)));
+        let l = next_state(&l, Some(vec![]), at(3));
+        assert_eq!(idle(&l), Some(at(2)));
+        assert!(matches!(next_state(&l, None, at(4)), Listeners::Unknown));
     }
 
     /// Prints who records from the cable right now (`cargo test -- --ignored --nocapture`).

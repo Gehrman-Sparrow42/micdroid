@@ -11,14 +11,17 @@ object Protocol {
     val ACK_OK = "PMOK".toByteArray(Charsets.US_ASCII)
     val ACK_ERR = "PMER".toByteArray(Charsets.US_ASCII)
 
-    fun hello(sampleRate: Int, channels: Int = 1, bits: Int = 16): ByteArray =
+    /** Hello flag: on standby, waiting to hear whether the PC wants the microphone. */
+    private const val FLAG_ON_STANDBY = 1
+
+    fun hello(sampleRate: Int, channels: Int = 1, bits: Int = 16, onStandby: Boolean = false): ByteArray =
         ByteBuffer.allocate(HELLO_LEN).order(ByteOrder.LITTLE_ENDIAN).apply {
             put("PMIC".toByteArray(Charsets.US_ASCII))
             putShort(VERSION)
             putShort(channels.toShort())
             putInt(sampleRate)
             putShort(bits.toShort())
-            putShort(0) // flags
+            putShort((if (onStandby) FLAG_ON_STANDBY else 0).toShort()) // flags
         }.array()
 
     /** Convert i16 samples to little-endian bytes into [out] (size >= 2*count). */

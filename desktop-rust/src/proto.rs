@@ -58,6 +58,10 @@ pub enum Msg {
         /// 16 random bytes, base64.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         nonce_c: Option<String>,
+        /// The phone is on standby: its microphone stays off if the PC
+        /// answers the handshake with `standby`.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        standby: bool,
     },
     /// Over the USB tunnel only: ask the PC for a pairing key.
     PairRequest {
@@ -324,11 +328,16 @@ mod tests {
             codecs: vec!["pcm16".into()],
             device_id: Some("phone-0001".into()),
             nonce_c: None,
+            standby: true,
         };
         let mut buf = Vec::new();
         write_msg(&mut buf, &m).unwrap();
         assert!(String::from_utf8_lossy(&buf[4..]).contains("\"t\":\"hello\""));
         assert_eq!(read_msg(&mut &buf[..]).unwrap(), m);
+
+        // Phone apps from before the field exist.
+        let old = r#"{"t":"hello","v":2,"device_name":"phone","rate":48000,"channels":1,"codecs":["pcm16"]}"#;
+        assert!(matches!(serde_json::from_str(old).unwrap(), Msg::Hello { standby: false, .. }));
 
         // The phone matches these exact strings.
         for (m, json) in [(Msg::Standby, "{\"t\":\"standby\"}"), (Msg::Resume, "{\"t\":\"resume\"}")] {

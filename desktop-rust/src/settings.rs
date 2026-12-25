@@ -11,7 +11,7 @@ use crate::state::Shared;
 
 pub const FPS_CHOICES: [u32; 4] = [10, 15, 30, 60];
 /// Phone standby delays (minutes; 0 = never).
-pub const STANDBY_CHOICES: [u32; 4] = [5, 10, 30, 0];
+pub const STANDBY_CHOICES: [u32; 6] = [1, 2, 5, 10, 30, 0];
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 #[serde(default)]
@@ -41,7 +41,7 @@ pub struct Settings {
     /// Upper bound for window redraws per second.
     pub fps_limit: u32,
 
-    /// Put the phone on standby after this many minutes with no app
+    /// Put the phone on standby this many minutes after the last app stopped
     /// recording from the cable (0 = never).
     pub standby_after_min: u32,
 }
@@ -64,7 +64,7 @@ impl Default for Settings {
             limiter_ceiling_db: -1.0,
             limiter_release_ms: 100.0,
             fps_limit: 30,
-            standby_after_min: 10,
+            standby_after_min: 2,
         }
     }
 }

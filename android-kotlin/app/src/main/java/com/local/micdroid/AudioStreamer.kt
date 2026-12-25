@@ -39,7 +39,8 @@ internal class MicGate(startedAt: Long, private val graceMs: Long = 5000) {
  *
  * Standby lets the service drop its wake locks as well: when the PC says no
  * app records from it (microphone off), or when no PC has been reachable for
- * [NO_PC_STANDBY_MS] (slow retries); see [StandbyReason].
+ * [NO_PC_STANDBY_MS] (slow retries); see [StandbyReason]. Reconnecting on
+ * standby does not open the microphone unless an app on the PC wants it.
  */
 class AudioStreamer(private val context: Context) {
     @Volatile private var running = false
@@ -242,22 +243,36 @@ class AudioStreamer(private val context: Context) {
                 if (!sleep(RETRY_MS)) break
             }
         }
+        link?.close() // stop() may have run before the last link was in place
         MicDroidState.transport.value = null
     }
 
-    /** Make [l] the link the audio thread sends to. */
+    /**
+     * Make [l] the link the audio thread sends to. On standby the microphone
+     * stays off if the PC still has no use for it.
+     */
     private fun use(l: PcLink) {
-        setStandby(null)
+        val idle = standby != null && staysOnStandby(l)
+        setStandby(if (idle) StandbyReason.NO_LISTENER else null)
         freshLink = true
         link = l
         MicDroidState.transport.value = if (l is WifiLink) Connection.WIFI else Connection.USB
         MicDroidState.errorMessage.value = null
-        if (MicDroidState.link.value != Link.MIC_ERROR) MicDroidState.link.value = Link.STREAMING
+        if (!idle && MicDroidState.link.value != Link.MIC_ERROR) MicDroidState.link.value = Link.STREAMING
+    }
+
+    /** Give the PC a moment to answer our "on standby" hello with standby. */
+    private fun staysOnStandby(l: PcLink): Boolean {
+        val until = SystemClock.elapsedRealtime() + STANDBY_ANSWER_MS
+        while (!l.standby && l.alive && SystemClock.elapsedRealtime() < until) {
+            if (!sleep(10)) break
+        }
+        return l.standby
     }
 
     /** USB link; pairs on the side once if the phone has no pairing, so Wi-Fi works later without a cable. */
     private fun connectUsb(pairTried: Boolean): UsbLink {
-        val l = UsbLink.connect(SAMPLE_RATE)
+        val l = UsbLink.connect(SAMPLE_RATE, onStandby = standby != null)
         if (!pairTried && Pairing.pcNames(context).isEmpty()) tryPairOverUsb()
         return l
     }
@@ -287,11 +302,11 @@ class AudioStreamer(private val context: Context) {
 
     /** [WifiLink.connect], pairing over the USB cable first if the PC asks for it. */
     private fun connectPaired(host: String): WifiLink = try {
-        WifiLink.connect(context, host, SAMPLE_RATE, WifiLink.deviceName())
+        WifiLink.connect(context, host, SAMPLE_RATE, WifiLink.deviceName(), onStandby = standby != null)
     } catch (e: NotPairedException) {
         Log.i(TAG, "not paired: ${e.message}")
         if (!tryPairOverUsb()) throw NotPairedException(context.getString(R.string.err_not_paired))
-        WifiLink.connect(context, host, SAMPLE_RATE, WifiLink.deviceName())
+        WifiLink.connect(context, host, SAMPLE_RATE, WifiLink.deviceName(), onStandby = standby != null)
     }
 
     private fun tryPairOverUsb(): Boolean = try {
@@ -434,6 +449,8 @@ class AudioStreamer(private val context: Context) {
         private const val USB_PROBE_MS = 3000L
         /** How often standby is checked; also bounds how long resuming takes. */
         private const val STANDBY_POLL_MS = 200L
+        /** How long a PC has to answer a hello sent on standby with standby. */
+        private const val STANDBY_ANSWER_MS = 500L
         /** No PC reachable for this long: wake locks off, slow retries. */
         private const val NO_PC_STANDBY_MS = 10 * 60_000L
         private const val NO_PC_RETRY_MS = 60_000L

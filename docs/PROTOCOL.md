@@ -24,7 +24,7 @@ All integers are little-endian.
 | 6      | 2    | channels      | `1` (mono)                    |
 | 8      | 4    | sample_rate   | e.g. `48000`                  |
 | 12     | 2    | bits          | `16` (signed PCM)             |
-| 14     | 2    | flags         | reserved, `0`                 |
+| 14     | 2    | flags         | bit 0: the phone is on standby (section 4); the rest `0` |
 
 ## 2. Server reply (PC -> phone), 4 bytes
 
@@ -53,6 +53,11 @@ After `PMOK` the PC may send:
   the microphone and sends nothing, but keeps the connection.
 * `PRSM` — resume: an app records again. The phone closes this connection and
   connects again at once, which starts a fresh stream.
+
+A phone that is on standby when it connects sets hello flag bit 0. If no app
+records, the PC then sends `PSBY` right after `PMOK`, and the phone waits up to
+500 ms for it before it turns the microphone on. Without the flag the PC lets
+the phone stream for 30 s first.
 
 A phone that never reads after `PMOK` just keeps streaming; the PC ignores it.
 
@@ -84,6 +89,10 @@ PC -> phone  {"t":"welcome","v":2,"pc_name":"BERKAYPC","udp_port":5001,"session_
               "config":{"codec":"pcm16","frame_ms":10,"redundancy":false},"mac":"<HMAC, base64>"}
 any step: PC -> phone  {"t":"reject","reason":"...","code":"not_paired"|"update_app"}
 ```
+
+A phone on standby adds `"standby":true` to its hello. If no app records from
+the cable, `standby` then follows right after `welcome`; the phone waits up to
+500 ms for it before it turns the microphone on.
 
 ### Pairing and authentication
 
@@ -121,7 +130,7 @@ During the session:
 | `config` | PC -> phone | when the latency preset changes | `config` (same shape as in `welcome`) |
 | `bye` | either | on clean shutdown | |
 | `reject` | PC -> phone | the phone was removed from the PC's paired list | `reason`, `code`: `not_paired`; the PC then closes the session |
-| `standby` | PC -> phone | no app has recorded from the cable for the set time | none. The phone stops the microphone and audio; the PC now pings every 20 s and ends the session after 65 s of silence |
+| `standby` | PC -> phone | no app records from the cable: after the set time if one did in this session, else after 30 s, or at once if the hello said `standby` | none. The phone stops the microphone and audio; the PC now pings every 20 s and ends the session after 65 s of silence |
 | `resume` | PC -> phone | an app records from the cable again | none. The phone closes the session and connects again at once; the PC closes it after 3 s if the phone doesn't |
 
 Latency measurement fields in `pong` (all optional; a phone without them

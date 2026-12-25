@@ -124,7 +124,8 @@ class UsbLink private constructor(private val socket: Socket) : PcLink {
     }
 
     companion object {
-        fun connect(sampleRate: Int): UsbLink {
+        /** [onStandby]: the PC then answers at once with [standby] if no app wants the microphone. */
+        fun connect(sampleRate: Int, onStandby: Boolean = false): UsbLink {
             val s = Socket()
             try {
                 s.tcpNoDelay = true
@@ -133,7 +134,7 @@ class UsbLink private constructor(private val socket: Socket) : PcLink {
                 // the PC, so only the PMOK reply proves the PC app is there.
                 s.soTimeout = HANDSHAKE_TIMEOUT_MS
                 s.getOutputStream().apply {
-                    write(Protocol.hello(sampleRate))
+                    write(Protocol.hello(sampleRate, onStandby = onStandby))
                     flush()
                 }
                 val ack = ByteArray(4)
@@ -280,8 +281,12 @@ class WifiLink private constructor(
          * Connect to the PC app at [host] and perform the v2 handshake (mutual
          * authentication with the pairing key, see [Crypto]). Throws
          * [NotPairedException] if the PC does not know this phone.
+         * [onStandby]: the PC then answers at once with [standby] if no app
+         * wants the microphone.
          */
-        fun connect(context: Context, host: String, sampleRate: Int, deviceName: String): WifiLink {
+        fun connect(
+            context: Context, host: String, sampleRate: Int, deviceName: String, onStandby: Boolean = false,
+        ): WifiLink {
             if (host.isBlank()) throw IOException("no PC address set")
             val net = wifiNetwork(context)
             val s = Socket()
@@ -304,6 +309,7 @@ class WifiLink private constructor(
                     .put("codecs", JSONArray().put("pcm16"))
                     .put("device_id", deviceId)
                     .put("nonce_c", Crypto.b64(nonceC))
+                if (onStandby) hello.put("standby", true)
                 Protocol2.writeFrame(out, hello.toString())
                 val challenge = expect(input, "challenge")
                 val pcId = challenge.getString("pc_id")

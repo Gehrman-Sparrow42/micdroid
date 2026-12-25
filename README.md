@@ -56,10 +56,12 @@ flowchart LR
   buffer grows with the jitter it measures. *Stable* also sends every frame twice.
 - **Pair once, then no cable.** The phone pairs through the USB cable on its own
   and finds the PC on the network by broadcast. You don't need to type an IP address.
-- **Standby when nobody listens.** With no app recording from "CABLE Output"
-  for 10 minutes (Discord, OBS and the like closed), the phone turns its
-  microphone off and drops its wake locks. It comes back within about a second
-  once an app starts recording.
+- **Standby when nobody listens.** When the last app (Discord, OBS and the like)
+  stops recording from "CABLE Output", the phone turns its microphone off and
+  drops its wake locks after 2 minutes. If no app has used the connection at
+  all, 30 seconds are enough, and a phone that reconnects on standby keeps its
+  microphone off. It comes back within about a second once an app starts
+  recording.
 - **No PC, no microphone.** When the PC shuts down or the connection drops, the
   microphone goes off after 5 seconds and comes back when the PC answers. After
   10 minutes the phone also drops its wake locks and checks once a minute, or
@@ -181,7 +183,7 @@ Open the window from the tray icon. Settings save automatically.
 | Allow Wi-Fi connections | Off | Listens on the local network (TCP 5000, UDP 5001) |
 | Noise gate | Off | Threshold in dBFS |
 | Hard limiter | Off | Boost, ceiling, and release |
-| Phone standby | after 10 min | 5 / 10 / 30 min or Never; only with VB-Cable, where the PC can see who records |
+| Phone standby | after 2 min | 1 / 2 / 5 / 10 / 30 min after the last app stops recording, or Never; only with VB-Cable, where the PC can see who records |
 | FPS limit | 30 | Window redraw cap; nothing is drawn while hidden |
 | Start with Windows | On | Starts hidden in the tray |
 

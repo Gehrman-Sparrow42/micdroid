@@ -21,7 +21,7 @@ use crate::latency::Transport;
 use crate::net::{self, UdpRoute};
 use crate::pipeline::Pipeline;
 use crate::proto;
-use crate::state::{ClientInfo, Shared};
+use crate::state::{ClientInfo, SessionStart, Shared};
 
 pub const PORT: u16 = 5000;
 const HELLO_LEN: usize = 16;
@@ -30,6 +30,11 @@ const READ_TIMEOUT: Duration = Duration::from_secs(3);
 /// microphone, keep the connection) and resume (reconnect and stream).
 const STANDBY: &[u8; 4] = b"PSBY";
 const RESUME: &[u8; 4] = b"PRSM";
+/// Hello flag: the phone is on standby and waits for `STANDBY` before
+/// turning its microphone on.
+const FLAG_ON_STANDBY: u16 = 1 << 0;
+/// Longest wait at startup for the first look at the recording apps.
+const LISTENERS_WAIT: Duration = Duration::from_secs(3);
 /// How often a v1 session checks whether to stand by or resume.
 const CHECK_EVERY: Duration = Duration::from_millis(500);
 
@@ -44,6 +49,7 @@ pub struct Hello {
     pub channels: u16,
     pub sample_rate: u32,
     pub bits: u16,
+    pub on_standby: bool,
 }
 
 pub fn parse_hello(b: &[u8; HELLO_LEN]) -> Result<Hello> {
@@ -55,6 +61,7 @@ pub fn parse_hello(b: &[u8; HELLO_LEN]) -> Result<Hello> {
         channels: u16::from_le_bytes([b[6], b[7]]),
         sample_rate: u32::from_le_bytes([b[8], b[9], b[10], b[11]]),
         bits: u16::from_le_bytes([b[12], b[13]]),
+        on_standby: u16::from_le_bytes([b[14], b[15]]) & FLAG_ON_STANDBY != 0,
     };
     if h.version != 1 {
         bail!("unsupported protocol version {}", h.version);
@@ -80,6 +87,7 @@ pub fn spawn(shared: Arc<Shared>, producer: SharedProducer) {
         .spawn(move || {
             // Handle of the currently active connection so a newcomer can kick it.
             let active: Arc<ActiveConn> = Arc::new(Mutex::new(None));
+            wait_for_listeners(&shared);
             loop {
                 let ip = net::bind_ip(&shared);
                 let listener = match TcpListener::bind((std::net::Ipv4Addr::from(ip), PORT)) {
@@ -130,6 +138,16 @@ pub fn spawn(shared: Arc<Shared>, producer: SharedProducer) {
             }
         })
         .expect("spawn listener thread");
+}
+
+/// A phone reconnects within a second of the app starting; accept it only
+/// once it is known whether an app records, or its microphone would turn on
+/// for nothing. Bounded, in case the output device takes long to open.
+fn wait_for_listeners(shared: &Shared) {
+    let start = Instant::now();
+    while !shared.listeners_checked.load(Ordering::Acquire) && start.elapsed() < LISTENERS_WAIT {
+        std::thread::sleep(Duration::from_millis(20));
+    }
 }
 
 /// Make this connection the active one: shut the previous one down (its
@@ -266,14 +284,14 @@ fn receive_loop(
     // Wake up regularly to check for standby; READ_TIMEOUT still applies to
     // the audio while streaming.
     stream.set_read_timeout(Some(CHECK_EVERY))?;
-    let session_start = Instant::now();
-    let mut last_data = session_start;
+    let session = SessionStart::now(hello.on_standby);
+    let mut last_data = session.at;
     let mut standby = false;
 
     loop {
-        let wanted = shared.standby_wanted(session_start);
+        let wanted = shared.standby_wanted(&session);
         if wanted && !standby {
-            log::info!("no app has recorded from the cable for a while: phone on standby");
+            log::info!("no app is recording from the cable: phone on standby");
             stream.write_all(STANDBY).context("sending standby")?;
             standby = true;
             shared.phone_standby.store(true, Ordering::Relaxed);
@@ -345,7 +363,10 @@ fn receive_loop(
 
 #[cfg(test)]
 mod tests {
+    use ringbuf::traits::Split;
+
     use super::*;
+    use crate::state::Listeners;
 
     fn hello(v: u16, ch: u16, rate: u32, bits: u16) -> [u8; 16] {
         let mut b = [0u8; 16];
@@ -372,11 +393,94 @@ mod tests {
         assert!(contain_panic(|| Ok(())).is_ok());
     }
 
+    /// A phone connected to `handle_client` over loopback, with no app
+    /// recording from the cable. Reads time out after 5 s.
+    fn connect_phone() -> (TcpStream, Arc<Shared>) {
+        let shared = Arc::new(Shared::new(crate::pairing::Pairings::in_memory()));
+        shared.standby_after_min.store(10, Ordering::Relaxed);
+        set_recording(&shared, &[]);
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let phone = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        phone.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        let (stream, peer) = listener.accept().unwrap();
+        let sh = shared.clone();
+        std::thread::spawn(move || {
+            let (prod, _cons) = ringbuf::HeapRb::<f32>::new(48_000).split();
+            let producer = Arc::new(Mutex::new(prod));
+            handle_client(stream, peer, &sh, &producer, &Mutex::new(None), &UdpRoute::default())
+        });
+        (phone, shared)
+    }
+
+    fn set_recording(shared: &Shared, apps: &[&str]) {
+        *shared.listeners.lock().unwrap() =
+            Listeners::Known { apps: apps.iter().map(|a| a.to_string()).collect(), idle_since: None };
+    }
+
+    fn read4(s: &mut TcpStream) -> [u8; 4] {
+        let mut b = [0u8; 4];
+        s.read_exact(&mut b).unwrap();
+        b
+    }
+
+    #[test]
+    fn a_usb_phone_on_standby_streams_only_when_an_app_records() {
+        let (mut phone, shared) = connect_phone();
+        let mut h = hello(1, 1, 48000, 16);
+        h[14] = FLAG_ON_STANDBY as u8;
+        phone.write_all(&h).unwrap();
+        assert_eq!(&read4(&mut phone), b"PMOK");
+        // The phone waits 500 ms for this before it opens the microphone.
+        phone.set_read_timeout(Some(Duration::from_millis(400))).unwrap();
+        assert_eq!(&read4(&mut phone), STANDBY);
+        phone.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        set_recording(&shared, &["Discord.exe"]);
+        assert_eq!(&read4(&mut phone), RESUME);
+    }
+
+    #[test]
+    fn a_wifi_phone_on_standby_streams_only_when_an_app_records() {
+        use crate::crypto::{self, Role};
+        use crate::proto::Msg;
+
+        let (mut phone, shared) = connect_phone();
+        let id = "phone-0001";
+        let key = shared.pairings.pair(id, "phone").unwrap();
+        let nonce_c = crypto::random_bytes::<{ crypto::NONCE_LEN }>();
+        phone.write_all(proto::MAGIC_V2).unwrap();
+        let hello = Msg::Hello {
+            v: 2,
+            device_name: "phone".into(),
+            rate: 48000,
+            channels: 1,
+            codecs: vec!["pcm16".into()],
+            device_id: Some(id.into()),
+            nonce_c: Some(crypto::b64(&nonce_c)),
+            standby: true,
+        };
+        proto::write_msg(&mut phone, &hello).unwrap();
+        let Msg::Challenge { pc_id, nonce_s, .. } = proto::read_msg(&mut phone).unwrap() else { panic!() };
+        let nonce_s = crypto::unb64_exact::<{ crypto::NONCE_LEN }>(&nonce_s, "nonce_s").unwrap();
+        let transcript = crypto::transcript(id, &pc_id, &nonce_c, &nonce_s);
+        let mac = crypto::b64(&crypto::mac(&key, &transcript, Role::Phone));
+        proto::write_msg(&mut phone, &Msg::Auth { mac }).unwrap();
+        assert!(matches!(proto::read_msg(&mut phone).unwrap(), Msg::Welcome { .. }));
+        phone.set_read_timeout(Some(Duration::from_millis(400))).unwrap();
+        assert_eq!(proto::read_msg(&mut phone).unwrap(), Msg::Standby);
+        phone.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        set_recording(&shared, &["Discord.exe"]);
+        assert_eq!(proto::read_msg(&mut phone).unwrap(), Msg::Resume);
+    }
+
     #[test]
     fn parses_valid_hello() {
         let h = parse_hello(&hello(1, 1, 48000, 16)).unwrap();
         assert_eq!(h.sample_rate, 48000);
         assert_eq!(h.channels, 1);
+        assert!(!h.on_standby);
+        let mut b = hello(1, 1, 48000, 16);
+        b[14] = 1;
+        assert!(parse_hello(&b).unwrap().on_standby);
     }
 
     #[test]

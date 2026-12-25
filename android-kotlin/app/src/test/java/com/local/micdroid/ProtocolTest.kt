@@ -16,6 +16,8 @@ class ProtocolTest {
         assertArrayEquals(byteArrayOf(0x80.toByte(), 0xBB.toByte(), 0, 0), h.copyOfRange(8, 12))
         // 16 bits, flags 0
         assertArrayEquals(byteArrayOf(16, 0, 0, 0), h.copyOfRange(12, 16))
+        // flag bit 0: on standby
+        assertArrayEquals(byteArrayOf(16, 0, 1, 0), Protocol.hello(48000, onStandby = true).copyOfRange(12, 16))
     }
 
     @Test

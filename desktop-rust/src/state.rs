@@ -162,12 +162,30 @@ pub struct Shared {
     pub listen_addr: Mutex<String>,
     /// Apps recording from the capture side of the output device.
     pub listeners: Mutex<Listeners>,
+    /// `listeners` was filled in once. Until then no phone is accepted: it
+    /// could not be told to stay on standby.
+    pub listeners_checked: AtomicBool,
     /// The connected phone is on standby (asked by `standby_wanted`).
     pub phone_standby: AtomicBool,
 }
 
-/// Least streaming time of a session before standby.
+/// How long a session streams with no app recording at all before standby.
 pub const STANDBY_GRACE: Duration = Duration::from_secs(30);
+
+/// The start of a phone's session, for `Shared::standby_wanted`.
+#[derive(Clone, Copy, Debug)]
+pub struct SessionStart {
+    pub at: Instant,
+    /// The phone was on standby and keeps its microphone off until it knows
+    /// whether an app wants it.
+    pub from_standby: bool,
+}
+
+impl SessionStart {
+    pub fn now(from_standby: bool) -> Self {
+        Self { at: Instant::now(), from_standby }
+    }
+}
 
 /// Who records from the capture side of the output device ("CABLE Output").
 #[derive(Clone, Debug, Default)]
@@ -178,7 +196,8 @@ pub enum Listeners {
     Known {
         /// Process names, e.g. "Discord.exe".
         apps: Vec<String>,
-        /// When `apps` became empty.
+        /// When the last app stopped recording. None while one records, and
+        /// if none has recorded yet.
         idle_since: Option<Instant>,
     },
 }
@@ -238,23 +257,28 @@ impl Shared {
             listen_addr: Mutex::new(String::new()),
             standby_after_min: AtomicU32::new(0),
             listeners: Mutex::new(Listeners::Unknown),
+            listeners_checked: AtomicBool::new(false),
             phone_standby: AtomicBool::new(false),
         }
     }
 
-    /// Should the phone of a session that started at `session_start` stand
-    /// by? Yes once no app has recorded from the cable for the configured
-    /// time. A new session streams for at least `STANDBY_GRACE` first, so
-    /// the phone's meter and a quick reconnect still work.
-    pub fn standby_wanted(&self, session_start: Instant) -> bool {
+    /// Should the phone of this session stand by, because no app records from
+    /// the cable?
+    ///
+    /// The configured time only bridges pauses: it applies once an app has
+    /// recorded during this session. A session no app has used streams for
+    /// `STANDBY_GRACE` (so the phone's meter works after pressing Start), or
+    /// not at all if the phone comes from standby.
+    pub fn standby_wanted(&self, session: &SessionStart) -> bool {
         let min = self.standby_after_min.load(Ordering::Relaxed);
-        if min == 0 || session_start.elapsed() < STANDBY_GRACE {
+        if min == 0 {
             return false;
         }
         match &*self.listeners.lock().unwrap() {
-            Listeners::Known { apps, idle_since: Some(t) } if apps.is_empty() => {
-                t.elapsed() >= Duration::from_secs(u64::from(min) * 60)
-            }
+            Listeners::Known { apps, idle_since } if apps.is_empty() => match idle_since {
+                Some(t) if *t > session.at => t.elapsed() >= Duration::from_secs(u64::from(min) * 60),
+                _ => session.from_standby || session.at.elapsed() >= STANDBY_GRACE,
+            },
             _ => false,
         }
     }
@@ -274,18 +298,46 @@ mod tests {
         s
     }
 
+    fn session(age_secs: u64, from_standby: bool) -> SessionStart {
+        SessionStart { at: Instant::now() - Duration::from_secs(age_secs), from_standby }
+    }
+
     #[test]
-    fn stands_by_only_after_the_delay_with_no_app_recording() {
-        let old = Instant::now() - Duration::from_secs(3600);
-        assert!(shared(10, &[], Some(Duration::from_secs(601))).standby_wanted(old));
-        assert!(!shared(10, &[], Some(Duration::from_secs(599))).standby_wanted(old));
-        assert!(!shared(10, &["Discord.exe"], None).standby_wanted(old));
-        assert!(!shared(0, &[], Some(Duration::from_secs(9999))).standby_wanted(old));
-        // A new session streams for a while first.
-        assert!(!shared(10, &[], Some(Duration::from_secs(9999))).standby_wanted(Instant::now()));
-        // Not a virtual cable: unknown, never stand by.
+    fn a_used_session_stands_by_after_the_delay() {
+        let old = session(3600, false);
+        assert!(shared(10, &[], Some(Duration::from_secs(601))).standby_wanted(&old));
+        assert!(!shared(10, &[], Some(Duration::from_secs(599))).standby_wanted(&old));
+        assert!(!shared(10, &["Discord.exe"], None).standby_wanted(&old));
+        assert!(!shared(0, &[], Some(Duration::from_secs(3000))).standby_wanted(&old));
+        // Coming from standby makes no difference once an app has used it.
+        assert!(!shared(10, &[], Some(Duration::from_secs(599))).standby_wanted(&session(3600, true)));
+    }
+
+    #[test]
+    fn an_unused_session_does_not_wait_for_the_delay() {
+        // The PC just started and no app has recorded yet.
+        assert!(!shared(10, &[], None).standby_wanted(&session(29, false)));
+        assert!(shared(10, &[], None).standby_wanted(&session(31, false)));
+        // The last app stopped a minute before the phone moved to Wi-Fi.
+        let stopped = Some(Duration::from_secs(91));
+        assert!(!shared(10, &[], stopped).standby_wanted(&session(29, false)));
+        assert!(shared(10, &[], stopped).standby_wanted(&session(31, false)));
+    }
+
+    #[test]
+    fn a_phone_from_standby_stays_there_unless_an_app_records() {
+        let s = session(0, true);
+        assert!(shared(10, &[], None).standby_wanted(&s));
+        assert!(shared(10, &[], Some(Duration::from_secs(60))).standby_wanted(&s));
+        assert!(!shared(10, &["Discord.exe"], None).standby_wanted(&s));
+        assert!(!shared(0, &[], None).standby_wanted(&s));
+    }
+
+    #[test]
+    fn never_stands_by_without_a_virtual_cable() {
         let s = shared(10, &[], None);
         *s.listeners.lock().unwrap() = Listeners::Unknown;
-        assert!(!s.standby_wanted(old));
+        assert!(!s.standby_wanted(&session(3600, false)));
+        assert!(!s.standby_wanted(&session(3600, true)));
     }
 }

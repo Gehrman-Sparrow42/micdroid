@@ -22,7 +22,7 @@ use crate::pipeline::Pipeline;
 use crate::playout::Playout;
 use crate::proto::{self, AudioHeader, Msg, StreamConfig, CODEC_PCM16, FLAG_ENCRYPTED, HEADER_LEN, TYPE_AUDIO};
 use crate::server::contain_panic;
-use crate::state::{ClientInfo, Shared};
+use crate::state::{ClientInfo, SessionStart, Shared};
 
 /// Control link is considered dead after this long without any message
 /// (the phone answers a ping every second).
@@ -379,6 +379,7 @@ pub struct Accepted {
     audio_key: [u8; 16],
     /// The PC's MAC for the welcome message.
     pc_mac: String,
+    on_standby: bool,
 }
 
 pub fn pc_name() -> String {
@@ -396,14 +397,14 @@ fn reject(stream: &mut TcpStream, code: Option<&str>, reason: impl Into<String>)
 /// mutual authentication and returns the session to start; a `pair_request`
 /// (USB tunnel only) is answered here and returns None.
 pub fn handshake(stream: &mut TcpStream, peer: SocketAddr, shared: &Shared) -> Result<Option<Accepted>> {
-    let (v, device_name, rate, channels, codecs, device_id, nonce_c) =
+    let (v, device_name, rate, channels, codecs, device_id, nonce_c, on_standby) =
         match proto::read_msg(stream).context("reading hello")? {
             Msg::PairRequest { device_id, device_name } => {
                 pair(stream, peer, shared, &device_id, &device_name)?;
                 return Ok(None);
             }
-            Msg::Hello { v, device_name, rate, channels, codecs, device_id, nonce_c } => {
-                (v, device_name, rate, channels, codecs, device_id, nonce_c)
+            Msg::Hello { v, device_name, rate, channels, codecs, device_id, nonce_c, standby } => {
+                (v, device_name, rate, channels, codecs, device_id, nonce_c, standby)
             }
             other => return Err(reject(stream, None, format!("expected hello, got {other:?}"))),
         };
@@ -463,6 +464,7 @@ pub fn handshake(stream: &mut TcpStream, peer: SocketAddr, shared: &Shared) -> R
         device_id,
         device_name,
         rate,
+        on_standby,
     }))
 }
 
@@ -497,7 +499,7 @@ pub fn run_session(
     prod: &mut HeapProd<f32>,
     route: &UdpRoute,
 ) -> Result<()> {
-    let Accepted { device_id, device_name, rate, audio_key, pc_mac } = accepted;
+    let Accepted { device_id, device_name, rate, audio_key, pc_mac, on_standby } = accepted;
     let session_id = u32::from_le_bytes(crypto::random_bytes());
     let (tx, rx) = mpsc::channel();
     route.set(session_id, tx.clone(), AudioCipher::new(&audio_key));
@@ -552,7 +554,8 @@ pub fn run_session(
             })?;
 
         let _timer = HighResTimer::new();
-        session_loop(&mut stream, &rx, rate, &device_id, shared, prod, &mut config)
+        let session = SessionStart::now(on_standby);
+        session_loop(&mut stream, &rx, rate, &device_id, session, shared, prod, &mut config)
     });
     route.clear(session_id);
     let rejected = shared.udp_rejected.load(Ordering::Relaxed) - rejected_before;
@@ -577,14 +580,14 @@ pub fn run_session(
 fn standby(
     stream: &mut TcpStream,
     rx: &Receiver<Event>,
-    session_start: Instant,
+    session: SessionStart,
     device_id: &str,
     shared: &Shared,
 ) -> Result<()> {
     proto::write_msg(stream, &Msg::Standby)?;
-    log::info!("no app has recorded from the cable for a while: phone on standby");
+    log::info!("no app is recording from the cable: phone on standby");
     shared.phone_standby.store(true, Ordering::Relaxed);
-    let result = standby_loop(stream, rx, session_start, device_id, shared);
+    let result = standby_loop(stream, rx, session, device_id, shared);
     shared.phone_standby.store(false, Ordering::Relaxed);
     result
 }
@@ -592,7 +595,7 @@ fn standby(
 fn standby_loop(
     stream: &mut TcpStream,
     rx: &Receiver<Event>,
-    session_start: Instant,
+    session: SessionStart,
     device_id: &str,
     shared: &Shared,
 ) -> Result<()> {
@@ -619,7 +622,7 @@ fn standby_loop(
             }
             continue;
         }
-        if !shared.standby_wanted(session_start) {
+        if !shared.standby_wanted(&session) {
             log::info!("an app records from the cable again: resuming the phone");
             proto::write_msg(stream, &Msg::Resume)?;
             resumed = Some(now);
@@ -633,21 +636,26 @@ fn standby_loop(
         }
         if now >= next_ping {
             next_ping = now + STANDBY_PING;
-            proto::write_msg(stream, &Msg::Ping { t_pc: session_start.elapsed().as_micros() as u64 })?;
+            proto::write_msg(stream, &Msg::Ping { t_pc: session.at.elapsed().as_micros() as u64 })?;
         }
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn session_loop(
     stream: &mut TcpStream,
     rx: &Receiver<Event>,
     rate: u32,
     device_id: &str,
+    session: SessionStart,
     shared: &Shared,
     prod: &mut HeapProd<f32>,
     config: &mut StreamConfig,
 ) -> Result<()> {
-    let start = Instant::now();
+    if shared.standby_wanted(&session) {
+        return standby(stream, rx, session, device_id, shared);
+    }
+    let start = session.at;
     let mut playout = Playout::new(rate);
     let mut pipeline = Pipeline::new(rate);
     let mut decoded: Vec<f32> = Vec::with_capacity(1024);
@@ -778,9 +786,9 @@ fn session_loop(
                 meter.log_summary(start.elapsed(), "session", &playout, emitted, drain.dropped, shared.underruns.load(Ordering::Relaxed));
                 return Err(reject(stream, Some("not_paired"), "this phone was removed from the PC's paired phones"));
             }
-            if shared.standby_wanted(start) {
+            if shared.standby_wanted(&session) {
                 meter.log_summary(start.elapsed(), "session", &playout, emitted, drain.dropped, shared.underruns.load(Ordering::Relaxed));
-                return standby(stream, rx, start, device_id, shared);
+                return standby(stream, rx, session, device_id, shared);
             }
             if now >= next_summary {
                 next_summary += SUMMARY_EVERY;

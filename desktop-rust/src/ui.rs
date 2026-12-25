@@ -503,8 +503,8 @@ impl App {
                 })
                 .response
                 .on_hover_text(
-                    "When no app records from the cable for this long, the phone turns its \
-                     microphone off and sleeps. It resumes within about a second when an app \
+                    "This long after the last app stops recording from the cable, the phone turns \
+                     its microphone off and sleeps. It resumes within about a second when an app \
                      starts recording.",
                 );
         });
